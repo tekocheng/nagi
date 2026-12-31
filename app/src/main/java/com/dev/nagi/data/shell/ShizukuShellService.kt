@@ -8,8 +8,6 @@ import com.dev.nagi.shizuku.IShellLineCallback
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.util.Collections
-import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -24,11 +22,6 @@ class ShizukuShellService @JvmOverloads constructor(
 
     private val streamSeq = AtomicInteger(0)
     private val activeStreams = ConcurrentHashMap<Int, java.lang.Process>()
-    private val cancelledIds: MutableSet<Int> = Collections.synchronizedSet(
-        Collections.newSetFromMap(object : LinkedHashMap<Int, Boolean>(64, 0.75f, false) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 64
-        }),
-    )
 
     private fun extractUnixPid(proc: java.lang.Process): Int? {
         runCatching {
@@ -170,17 +163,11 @@ class ShizukuShellService @JvmOverloads constructor(
     ): Int {
         val cleanScript = script?.trim().orEmpty()
         if (cleanScript.isEmpty()) return 0
-        if (streamId > 0 && cancelledIds.remove(streamId)) return 130
         val boundedTimeout = timeoutMs.coerceIn(1_000L, 1_800_000L)
         return runCatching {
             val proc = ProcessBuilder("sh").redirectErrorStream(true).start()
             val token = if (streamId > 0) streamId else -streamSeq.incrementAndGet()
             activeStreams.put(token, proc)?.let { prev -> if (prev !== proc) terminateProcessTree(prev) }
-            if (streamId > 0 && cancelledIds.remove(streamId)) {
-                terminateProcessTree(proc)
-                activeStreams.remove(token, proc)
-                return@runCatching 130
-            }
             val doneLatch = CountDownLatch(1)
             val timedOut = AtomicBoolean(false)
             val watchdog = Thread {
@@ -232,16 +219,6 @@ class ShizukuShellService @JvmOverloads constructor(
                 watchdog.interrupt()
             }
         }.getOrDefault(1)
-    }
-
-    override fun cancelStream(streamId: Int) {
-        if (streamId <= 0) return
-        val proc = activeStreams.remove(streamId)
-        if (proc != null) {
-            terminateProcessTree(proc)
-        } else {
-            cancelledIds.add(streamId)
-        }
     }
 
     private fun cancelActive() {

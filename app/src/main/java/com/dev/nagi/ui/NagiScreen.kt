@@ -44,7 +44,10 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SettingsSuggest
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -79,12 +82,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dev.nagi.BuildConfig
 import com.dev.nagi.data.hyperos.HyperOsPowerKeeperPreset
 import com.dev.nagi.data.hyperos.HyperOsSuiteEngine
 import com.dev.nagi.data.hyperos.JoyoseOptimizerEngine
 import com.dev.nagi.data.hyperos.JoyosePreset
 import com.dev.nagi.data.hyperos.ThemePreference
 import com.dev.nagi.data.shell.ShizukuStatus
+import com.dev.nagi.data.updater.UpdateChannel
 import java.util.Locale
 
 @Composable
@@ -243,7 +248,7 @@ private fun WizardWelcomeStep(
         fontWeight = FontWeight.SemiBold,
     )
     Text(
-        text = "Nagi patches Joyose in place, silences PowerKeeper and System Daemon telemetry, and manages Xiaomi ad packages without modifying /system or requiring network access.",
+        text = "Nagi patches Joyose in place, silences PowerKeeper and System Daemon telemetry, and manages Xiaomi ad packages without modifying /system. Internet access is used only for optional GitHub update checks.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -443,6 +448,10 @@ private fun NagiMainScreen(
         )
     }
 
+    if (state.showUpdateDialog) {
+        NagiUpdateDialog(state = state, vm = vm)
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -473,6 +482,7 @@ private fun NagiMainScreen(
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = if (state.checkingAccess) "Checking shell access..." else "HyperOS Suite, ${state.privilege.label}",
@@ -484,6 +494,21 @@ private fun NagiMainScreen(
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { vm.setShowUpdateDialog(true) }) {
+                        BadgedBox(
+                            badge = {
+                                if (state.availableUpdate != null) {
+                                    Badge()
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = if (state.availableUpdate != null) "App updates, update available" else "App updates",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     IconButton(onClick = vm::openSetupWizard) {
                         Icon(
                             imageVector = Icons.Rounded.SettingsSuggest,
@@ -773,6 +798,198 @@ private fun NagiConfirmDialog(
 }
 
 private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+@Composable
+private fun NagiUpdateDialog(
+    state: NagiUiState,
+    vm: NagiViewModel,
+) {
+    val update = state.availableUpdate
+    val hasVerifiedApk = state.verifiedUpdateApk != null && !state.downloadingUpdate
+    AlertDialog(
+        onDismissRequest = { vm.setShowUpdateDialog(false) },
+        title = { Text("App Updates") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Installed: v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Release channel", style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        UpdateChannel.entries.forEach { ch ->
+                            val selected = state.updateChannel == ch
+                            if (selected) {
+                                Button(
+                                    onClick = { vm.selectUpdateChannel(ch) },
+                                    enabled = !state.downloadingUpdate,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp),
+                                ) {
+                                    Text(ch.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { vm.selectUpdateChannel(ch) },
+                                    enabled = !state.downloadingUpdate,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp),
+                                ) {
+                                    Text(ch.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (state.updateChannel == UpdateChannel.STABLE) {
+                            "Offers tagged Stable releases only."
+                        } else {
+                            "Offers CI pre-releases and newer Stable releases."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                ToggleRow(
+                    title = "Check automatically on launch",
+                    subtitle = "Checks GitHub Releases silently in the background.",
+                    checked = state.autoCheckUpdates,
+                    enabled = true,
+                    onCheckedChange = vm::setAutoCheckUpdates,
+                )
+                if (state.checkingUpdate) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = "Checking GitHub Releases...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (state.updateError.isNotBlank()) {
+                    Text(
+                        text = state.updateError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (update != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = update.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "${update.tagName} (${if (update.isPrerelease) "CI pre-release" else "Stable"})",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            if (update.notes.isNotBlank()) {
+                                Text(
+                                    text = update.notes,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 120.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                )
+                            }
+                            if (state.downloadingUpdate) {
+                                if (state.downloadProgress < 0) {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    Text(
+                                        text = "Downloading and verifying SHA-256...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        progress = { (state.downloadProgress / 100f).coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Text(
+                                        text = "Downloading and verifying SHA-256 (${state.downloadProgress}%)...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            } else if (hasVerifiedApk && !state.canInstallPackages) {
+                                Text(
+                                    text = "Allow Nagi to install unknown apps in Android settings before installing.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    if (!state.downloadingUpdate) {
+                        TextButton(
+                            onClick = { vm.checkForUpdates(silent = false) },
+                            enabled = !state.checkingUpdate,
+                        ) {
+                            Text("Check Again")
+                        }
+                    }
+                }
+                if (state.updateStatus.isNotBlank() && !state.downloadingUpdate) {
+                    Text(
+                        text = state.updateStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                state.downloadingUpdate -> TextButton(onClick = { vm.cancelUpdateDownload() }) {
+                    Text("Cancel Download")
+                }
+                hasVerifiedApk && !state.canInstallPackages -> Button(onClick = vm::openInstallPermissionSettings) {
+                    Text("Allow Install")
+                }
+                hasVerifiedApk -> Button(onClick = vm::installVerifiedUpdate) {
+                    Text("Install Update")
+                }
+                update != null -> Button(onClick = vm::downloadAvailableUpdate) {
+                    Text("Download & Verify")
+                }
+                else -> Button(
+                    onClick = { vm.checkForUpdates(silent = false) },
+                    enabled = !state.checkingUpdate,
+                ) {
+                    Text("Check Now")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { vm.setShowUpdateDialog(false) }) {
+                Text(if (state.downloadingUpdate) "Hide" else "Close")
+            }
+        },
+    )
+}
 
 @Composable
 private fun JoyoseTabContent(state: NagiUiState, vm: NagiViewModel) {

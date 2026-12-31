@@ -9,11 +9,4 @@ object NagiJson {
         encodeDefaults = true
         coerceInputValues = true
     }
-
-    val Pretty: Json = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-        encodeDefaults = true
-        prettyPrint = true
-    }
 }

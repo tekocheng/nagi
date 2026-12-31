@@ -4,7 +4,6 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.security.SecureRandom
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -34,11 +33,6 @@ object ShellRunner {
     @Volatile var cachedSuMountMaster: Boolean? = null
         private set
     @Volatile private var directRootProbed = false
-
-    private val activeRootShellPids = ConcurrentHashMap<AtomicReference<Process?>, Int>()
-    private val activeRootShellStartTicks = ConcurrentHashMap<AtomicReference<Process?>, Long>()
-    private val activeShizukuStreams = ConcurrentHashMap<AtomicReference<Process?>, Int>()
-    private val shizukuStreamIdGen = AtomicInteger(1)
 
     val SAFE_PKG_RE = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
 
@@ -182,16 +176,7 @@ object ShellRunner {
         isCancelled: () -> Boolean,
     ): Int {
         if (isCancelled()) return 130
-        if (activeProcessRef == null) {
-            return ShizukuBridge.execShellStreaming(script, onLine, timeoutSeconds, streamId = 0, isCancelled = isCancelled)
-        }
-        val sid = shizukuStreamIdGen.getAndUpdate { cur -> if (cur >= Int.MAX_VALUE - 1) 1 else cur + 1 }
-        activeShizukuStreams[activeProcessRef] = sid
-        return try {
-            ShizukuBridge.execShellStreaming(script, onLine, timeoutSeconds, streamId = sid, isCancelled = isCancelled)
-        } finally {
-            activeShizukuStreams.remove(activeProcessRef, sid)
-        }
+        return ShizukuBridge.execShellStreaming(script, onLine, timeoutSeconds, streamId = 0, isCancelled = isCancelled)
     }
 
     internal fun readLineBounded(reader: BufferedReader, maxChars: Int = MAX_SINGLE_LINE_CHARS): String? {
@@ -342,9 +327,6 @@ object ShellRunner {
                                     if (timedOut.get() || cancelled.get() || externallyCancelled || isCancelled()) {
                                         cancelled.set(true)
                                         dispatchKillOnce()
-                                    } else if (activeProcessRef != null) {
-                                        activeRootShellPids[activeProcessRef] = parsedPid.first
-                                        parsedPid.second?.let { activeRootShellStartTicks[activeProcessRef] = it }
                                     }
                                 }
                                 continue
@@ -366,13 +348,10 @@ object ShellRunner {
             } finally {
                 val externallyCancelled = activeProcessRef != null && activeProcessRef.get() !== proc
                 if (proc.isAlive || timedOut.get() || cancelled.get() || externallyCancelled || isCancelled()) {
-                    val stillTracked = activeProcessRef == null || activeRootShellPids.containsKey(activeProcessRef)
-                    if (stillTracked) dispatchKillOnce()
+                    dispatchKillOnce()
                     if (proc.isAlive) runCatching { proc.destroyForcibly() }
                 }
                 if (activeProcessRef != null) {
-                    activeRootShellPids.remove(activeProcessRef)
-                    activeRootShellStartTicks.remove(activeProcessRef)
                     activeProcessRef.compareAndSet(proc, null)
                 }
                 doneLatch.countDown()

@@ -5,6 +5,5 @@ import com.dev.nagi.shizuku.IShellLineCallback;
 interface INagiShellService {
     String runCommand(String script, long timeoutMs) = 2;
     int runStreamingWithId(int streamId, String script, long timeoutMs, IShellLineCallback callback) = 5;
-    void cancelStream(int streamId) = 6;
     void destroy() = 16777114;
 }

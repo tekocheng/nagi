@@ -8,12 +8,49 @@ android {
     namespace = "com.dev.nagi"
     compileSdk = 37
 
+    val baseVersion = "1.0.2"
+
+    fun gitOutput(vararg args: String): String = runCatching {
+        val execOut = providers.exec {
+            commandLine("git", *args)
+            isIgnoreExitValue = true
+        }
+        if (execOut.result.get().exitValue == 0) execOut.standardOutput.asText.get().trim() else ""
+    }.getOrDefault("")
+
+    val envVersionName = System.getenv("APP_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+    val envVersionCode = System.getenv("APP_VERSION_CODE")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+    val computedVersionCode = envVersionCode
+        ?: (gitOutput("rev-list", "--count", "HEAD").toIntOrNull()?.takeIf { it >= 3 } ?: 3)
+    val computedVersionName = envVersionName ?: run {
+        val stableTagRe = Regex("^v\\d+\\.\\d+\\.\\d+$")
+        val latestStableTag = gitOutput("tag", "-l", "v[0-9]*.[0-9]*.[0-9]*", "--merged", "HEAD")
+            .lineSequence()
+            .map { it.trim() }
+            .filter { stableTagRe.matches(it) }
+            .sortedWith(
+                compareBy<String>(
+                    { it.removePrefix("v").split(".")[0].toInt() },
+                    { it.removePrefix("v").split(".")[1].toInt() },
+                    { it.removePrefix("v").split(".")[2].toInt() },
+                ),
+            )
+            .lastOrNull()
+        val ciCount = if (latestStableTag != null) {
+            gitOutput("rev-list", "--count", "$latestStableTag..HEAD").toIntOrNull() ?: 0
+        } else {
+            gitOutput("rev-list", "--count", "HEAD").toIntOrNull() ?: 0
+        }
+        val shortSha = gitOutput("rev-parse", "--short=7", "HEAD").ifBlank { "local" }
+        if (ciCount == 0) baseVersion else "$baseVersion-ci.$ciCount.$shortSha"
+    }
+
     defaultConfig {
         applicationId = "com.dev.nagi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = computedVersionCode
+        versionName = computedVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

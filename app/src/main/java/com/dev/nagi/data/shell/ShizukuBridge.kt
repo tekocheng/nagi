@@ -118,7 +118,10 @@ object ShizukuBridge {
         }
     }
 
+    private val binderReceivedFired = AtomicBoolean(false)
+
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        binderReceivedFired.set(true)
         invalidateStatusCache()
         refreshStatus()
         if (_status.value.isReady) bindServiceAsync()
@@ -220,13 +223,16 @@ object ShizukuBridge {
             refreshStatus()
             return
         }
+        binderReceivedFired.set(false)
         runCatching {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
             Shizuku.addBinderDeadListener(binderDeadListener)
             Shizuku.addRequestPermissionResultListener(permissionResultListener)
         }
-        refreshStatus()
-        if (_status.value.isReady) bindServiceAsync()
+        if (!binderReceivedFired.get()) {
+            refreshStatus()
+            if (_status.value.isReady) bindServiceAsync()
+        }
     }
 
     fun setOnStateChangedListener(listener: (() -> Unit)?) {
@@ -254,8 +260,8 @@ object ShizukuBridge {
         if (statusGen.get() == genBefore) {
             cachedStatusAtNs = System.nanoTime()
             cachedStatus = computed
+            if (_status.value != computed) _status.value = computed
         }
-        if (_status.value != computed) _status.value = computed
         return computed
     }
 
@@ -411,12 +417,6 @@ object ShizukuBridge {
             onLine("! Shizuku stream error: ${exc.message ?: exc.javaClass.simpleName}")
             1
         }
-    }
-
-    fun cancelStream(streamId: Int) {
-        if (streamId <= 0) return
-        val svc = serviceRef.get() ?: return
-        runCatching { svc.cancelStream(streamId) }
     }
 
     fun parseCommandEnvelope(raw: String?): ShizukuExecResult {

@@ -19,6 +19,9 @@ import com.dev.nagi.data.shell.PrivilegeMode
 import com.dev.nagi.data.shell.ShellRunner
 import com.dev.nagi.data.shell.ShizukuBridge
 import com.dev.nagi.data.shell.ShizukuStatus
+import com.dev.nagi.data.updater.AppUpdater
+import com.dev.nagi.data.updater.AvailableUpdate
+import com.dev.nagi.data.updater.UpdateChannel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,7 +33,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.net.HttpURLConnection
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 enum class NagiTab(val label: String) {
     JOYOSE("Joyose"),
@@ -70,18 +77,38 @@ data class NagiUiState(
     val daemon: HyperOsDaemonStatus = HyperOsDaemonStatus(),
     val securityCenter: HyperOsSecurityCenterStatus = HyperOsSecurityCenterStatus(),
     val msa: XiaomiMsaAdBlockStatus = XiaomiMsaAdBlockStatus(),
+    val updateChannel: UpdateChannel = UpdateChannel.STABLE,
+    val autoCheckUpdates: Boolean = true,
+    val showUpdateDialog: Boolean = false,
+    val checkingUpdate: Boolean = false,
+    val downloadingUpdate: Boolean = false,
+    val downloadProgress: Int = 0,
+    val availableUpdate: AvailableUpdate? = null,
+    val verifiedUpdateApk: File? = null,
+    val updateError: String = "",
+    val updateStatus: String = "",
+    val canInstallPackages: Boolean = false,
 )
 
 class NagiViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences(HyperOsSuiteEngine.PREFS_NAME, Context.MODE_PRIVATE)
     private val refreshGen = AtomicLong(0L)
-    private var refreshJob: Job? = null
+    private val updateCheckGen = AtomicLong(0L)
+    private val updateDownloadGen = AtomicLong(0L)
+    private val downloadCancelled = AtomicBoolean(false)
+    private val activeUpdateConnRef = AtomicReference<HttpURLConnection?>(null)
+    private val refreshJobRef = AtomicReference<Job?>(null)
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
 
     private val _state = MutableStateFlow(
         NagiUiState(
             setupCompleted = prefs.getBoolean(KEY_SETUP_COMPLETED, false),
             themePref = readInitialThemePref(),
             dynamicColor = prefs.getBoolean(KEY_DYNAMIC_COLOR, true),
+            updateChannel = readInitialUpdateChannel(),
+            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
+            canInstallPackages = AppUpdater.canInstallPackages(application),
         ),
     )
     val state: StateFlow<NagiUiState> = _state.asStateFlow()
@@ -91,12 +118,203 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
             refreshAll(forceRootProbe = false)
         }
         refreshAll(forceRootProbe = true)
+        if (_state.value.autoCheckUpdates) {
+            checkForUpdates(silent = true)
+        }
     }
 
     override fun onCleared() {
         ShizukuBridge.setOnStateChangedListener(null)
-        refreshJob?.cancel()
+        refreshJobRef.getAndSet(null)?.cancel()
+        updateCheckJob?.cancel()
+        downloadCancelled.set(true)
+        AppUpdater.disconnectActive(activeUpdateConnRef)
+        updateDownloadJob?.cancel()
         super.onCleared()
+    }
+
+    private fun readInitialUpdateChannel(): UpdateChannel =
+        UpdateChannel.entries.firstOrNull { it.name == prefs.getString(KEY_UPDATE_CHANNEL, null) }
+            ?: UpdateChannel.STABLE
+
+    fun refreshInstallPermission() {
+        _state.update { it.copy(canInstallPackages = AppUpdater.canInstallPackages(getApplication())) }
+    }
+
+    fun setShowUpdateDialog(show: Boolean) {
+        _state.update {
+            it.copy(
+                showUpdateDialog = show,
+                canInstallPackages = if (show) AppUpdater.canInstallPackages(getApplication()) else it.canInstallPackages,
+            )
+        }
+    }
+
+    fun selectUpdateChannel(channel: UpdateChannel) {
+        if (_state.value.updateChannel == channel) return
+        prefs.edit().putString(KEY_UPDATE_CHANNEL, channel.name).apply()
+        cancelUpdateDownload(silent = true)
+        _state.update {
+            it.copy(
+                updateChannel = channel,
+                availableUpdate = null,
+                verifiedUpdateApk = null,
+                updateError = "",
+                updateStatus = "",
+            )
+        }
+        checkForUpdates(silent = false)
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, enabled).apply()
+        _state.update { it.copy(autoCheckUpdates = enabled) }
+    }
+
+    fun checkForUpdates(silent: Boolean) {
+        val gen = updateCheckGen.incrementAndGet()
+        updateCheckJob?.cancel()
+        val channel = _state.value.updateChannel
+        if (!silent) {
+            _state.update {
+                it.copy(
+                    checkingUpdate = true,
+                    updateError = "",
+                    updateStatus = "",
+                    verifiedUpdateApk = null,
+                )
+            }
+        }
+        updateCheckJob = viewModelScope.launch {
+            val result = AppUpdater.checkForUpdate(channel)
+            if (updateCheckGen.get() != gen) return@launch
+            result.onSuccess { update ->
+                _state.update {
+                    val staleApk = if (update?.tagName == it.availableUpdate?.tagName) it.verifiedUpdateApk else null
+                    it.copy(
+                        checkingUpdate = false,
+                        availableUpdate = update,
+                        verifiedUpdateApk = staleApk,
+                        updateError = "",
+                        updateStatus = if (!silent && update == null) "You are up to date on ${channel.label}." else "",
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        checkingUpdate = false,
+                        updateError = if (silent) it.updateError else (err.message ?: "Update check failed."),
+                        updateStatus = if (silent) it.updateStatus else "",
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAvailableUpdate() {
+        val update = _state.value.availableUpdate ?: return
+        if (_state.value.downloadingUpdate) return
+        val gen = updateDownloadGen.incrementAndGet()
+        downloadCancelled.set(false)
+        _state.update {
+            it.copy(
+                downloadingUpdate = true,
+                downloadProgress = 0,
+                verifiedUpdateApk = null,
+                updateError = "",
+                updateStatus = "Preparing download...",
+            )
+        }
+        updateDownloadJob = viewModelScope.launch {
+            val result = try {
+                AppUpdater.downloadAndVerifyUpdate(
+                    context = getApplication(),
+                    update = update,
+                    activeConnRef = activeUpdateConnRef,
+                    onProgress = { pct ->
+                        if (updateDownloadGen.get() == gen && !downloadCancelled.get()) {
+                            _state.update { it.copy(downloadProgress = pct, updateStatus = "") }
+                        }
+                    },
+                    isCancelled = { downloadCancelled.get() || updateDownloadGen.get() != gen },
+                )
+            } catch (_: CancellationException) {
+                if (updateDownloadGen.get() == gen) {
+                    _state.update {
+                        it.copy(downloadingUpdate = false, downloadProgress = 0, updateError = "", updateStatus = "Download cancelled.")
+                    }
+                }
+                return@launch
+            }
+            if (updateDownloadGen.get() != gen) return@launch
+            result.onSuccess { apkFile ->
+                _state.update {
+                    it.copy(
+                        downloadingUpdate = false,
+                        downloadProgress = 100,
+                        verifiedUpdateApk = apkFile,
+                        updateError = "",
+                        updateStatus = "SHA-256 verified. Ready to install.",
+                        canInstallPackages = AppUpdater.canInstallPackages(getApplication()),
+                    )
+                }
+            }.onFailure { err ->
+                val wasCancelled = downloadCancelled.get()
+                _state.update {
+                    it.copy(
+                        downloadingUpdate = false,
+                        downloadProgress = 0,
+                        updateError = if (wasCancelled) "" else (err.message ?: "Download failed."),
+                        updateStatus = if (wasCancelled) "Download cancelled." else "",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload(silent: Boolean = false) {
+        downloadCancelled.set(true)
+        updateDownloadGen.incrementAndGet()
+        AppUpdater.disconnectActive(activeUpdateConnRef)
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _state.update {
+            it.copy(
+                downloadingUpdate = false,
+                downloadProgress = 0,
+                updateStatus = if (silent) "" else "Download cancelled.",
+            )
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        runCatching { AppUpdater.launchInstallPermissionSettings(getApplication()) }
+            .onFailure { err ->
+                _state.update { it.copy(updateError = err.message ?: "Could not open install permission settings.") }
+            }
+    }
+
+    fun installVerifiedUpdate() {
+        val apk = _state.value.verifiedUpdateApk ?: return
+        if (!apk.isFile) {
+            _state.update {
+                it.copy(
+                    verifiedUpdateApk = null,
+                    updateError = "Downloaded APK is missing. Download it again.",
+                    updateStatus = "",
+                )
+            }
+            return
+        }
+        val app = getApplication<Application>()
+        if (!AppUpdater.canInstallPackages(app)) {
+            _state.update { it.copy(canInstallPackages = false) }
+            openInstallPermissionSettings()
+            return
+        }
+        AppUpdater.launchApkInstaller(app, apk).onFailure { err ->
+            _state.update { it.copy(updateError = err.message ?: "Could not open package installer.") }
+        }
     }
 
     private fun readInitialThemePref(): ThemePreference {
@@ -175,8 +393,7 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshAll(forceRootProbe: Boolean = true) {
         val myGen = refreshGen.incrementAndGet()
-        refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             _state.update { it.copy(checkingAccess = true, loading = true) }
             try {
                 val app = getApplication<Application>()
@@ -241,15 +458,16 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        refreshJobRef.getAndSet(job)?.cancel()
     }
 
     private suspend fun refreshTabSlice(tab: NagiTab) {
         val myGen = refreshGen.incrementAndGet()
-        refreshJob?.cancel()
-        refreshJob = null
+        refreshJobRef.getAndSet(null)?.cancel()
         val app = getApplication<Application>()
         val priv = _state.value.privilege
-        _state.update { it.copy(loading = true) }
+        // Clear checkingAccess in case refreshTabSlice cancelled an in-flight refreshAll.
+        _state.update { it.copy(checkingAccess = false, loading = true) }
         try {
             when (tab) {
                 NagiTab.JOYOSE -> {
@@ -490,6 +708,7 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAdGuardDns(enable: Boolean) = runAction(NagiTab.ADS, requireRoot = false) {
         if (enable) {
+            var pendingDnsSnapshot: Pair<String, String>? = null
             if (!prefs.contains(KEY_SAVED_DNS_MODE)) {
                 val (probeRc, probeLines) = withContext(Dispatchers.IO) {
                     ShellRunner.runShellCaptureChecked(
@@ -503,16 +722,19 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
                     val liveHost = probeLines.firstOrNull { it.startsWith("NAGI_DNS_HOST=") }
                         ?.substringAfter('=').orEmpty().trim().takeIf { it != "null" }.orEmpty()
                     if (!isAdGuardActive(liveMode, liveHost)) {
-                        prefs.edit()
-                            .putString(KEY_SAVED_DNS_MODE, liveMode)
-                            .putString(KEY_SAVED_DNS_HOST, liveHost)
-                            .apply()
+                        pendingDnsSnapshot = liveMode to liveHost
                     }
                 } else {
                     return@runAction false to "Could not read current Private DNS setting (exit $probeRc)."
                 }
             }
             val (rc, msg) = HyperOsSuiteEngine.setAdGuardPrivateDns(enable = true)
+            if (rc == 0 && pendingDnsSnapshot != null) {
+                prefs.edit()
+                    .putString(KEY_SAVED_DNS_MODE, pendingDnsSnapshot.first)
+                    .putString(KEY_SAVED_DNS_HOST, pendingDnsSnapshot.second)
+                    .apply()
+            }
             (rc == 0) to msg
         } else {
             val priorMode = prefs.getString(KEY_SAVED_DNS_MODE, "").orEmpty()
@@ -541,6 +763,8 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_LEGACY_DARK_THEME = "dark_theme"
         private const val KEY_SAVED_DNS_MODE = "saved_private_dns_mode"
         private const val KEY_SAVED_DNS_HOST = "saved_private_dns_host"
+        private const val KEY_UPDATE_CHANNEL = "update_channel"
+        private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
         private const val MAX_LOG_LINES = 60
 
         fun isAdGuardActive(mode: String, host: String): Boolean =

@@ -128,9 +128,6 @@ object HyperOsSuiteEngine {
         "$POWERKEEPER_PKG/com.miui.powerkeeper.resource.bigdata.resourcelight.GreenifyService",
     )
 
-    val POWERKEEPER_ALL_MANAGED_COMPONENTS =
-        POWERKEEPER_TELEMETRY_COMPONENTS + POWERKEEPER_KILLER_COMPONENTS
-
     val POWERKEEPER_LOGGING_PROPS = listOf(
         "persist.sys.power.log" to "0",
         "persist.sys.offlinelog.logcat" to "false",
@@ -197,6 +194,9 @@ object HyperOsSuiteEngine {
 
     @Volatile
     private var resolvedMsaComponents: List<String>? = null
+
+    @Volatile
+    private var resolvedSecurityCenterTelemetry: List<String>? = null
 
     fun isSafeManagedAdPackage(pkg: String): Boolean =
         AD_PACKAGE_SPECS.any { it.first == pkg } && ShellRunner.SAFE_PKG_RE.matches(pkg)
@@ -707,7 +707,6 @@ object HyperOsSuiteEngine {
             telemetryTotalCount = telComponents.size,
             killerDisabledCount = killDisabled,
             killerTotalCount = killerComponents.size,
-            loggingPropsSilenced = logProp == "0" || traceProp.equals("false", ignoreCase = true),
             mode = mode,
             loaded = true,
             rootProbed = true,
@@ -830,7 +829,6 @@ object HyperOsSuiteEngine {
             versionName = verName,
             telemetryDisabledCount = telDisabled,
             telemetryTotalCount = daemonComponents.size,
-            uploadLogDisabled = uploadVal == "0",
             mqsDumpSizeBytes = mqsBytes,
             mode = classifyDaemonMode(true, telDisabled, daemonComponents.size),
             loaded = true,
@@ -989,10 +987,7 @@ object HyperOsSuiteEngine {
 
         XiaomiMsaAdBlockStatus(
             packages = updatedPkgs,
-            msaComponentsDisabled = msaCompDisabled,
             msaComponentsTotal = msaComponents.size,
-            personalizedAdDisabled = persSec == "0" || persGlb == "0",
-            uploadLogDisabled = uploadVal == "0",
             privateDnsMode = dnsMode,
             privateDnsHost = dnsHost,
             loaded = true,
@@ -1131,10 +1126,9 @@ object HyperOsSuiteEngine {
         return sp.getBoolean(KEY_COOLDOWN_KERNEL_BOOT, false)
     }
 
-    @android.annotation.SuppressLint("ApplySharedPref")
     fun setKernelCoolDownBootEnabled(context: Context, enabled: Boolean) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sp.edit().putBoolean(KEY_COOLDOWN_KERNEL_BOOT, enabled).commit()
+        sp.edit().putBoolean(KEY_COOLDOWN_KERNEL_BOOT, enabled).apply()
     }
 
     internal fun resolveTelemetryBootEnabled(
@@ -1197,10 +1191,9 @@ object HyperOsSuiteEngine {
         parseHyperOsAutoStartResult(lines)
     }
 
-    @android.annotation.SuppressLint("ApplySharedPref")
     fun setTelemetryCoolDownBootEnabled(context: Context, enabled: Boolean) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sp.edit().putBoolean(KEY_COOLDOWN_TELEMETRY_BOOT, enabled).commit()
+        sp.edit().putBoolean(KEY_COOLDOWN_TELEMETRY_BOOT, enabled).apply()
     }
 
     fun buildHyperOsLogcatSilenceScript(silence: Boolean): String {
@@ -1507,9 +1500,15 @@ object HyperOsSuiteEngine {
     suspend fun setHyperOsTelemetryFrozen(
         context: Context,
         freeze: Boolean,
+        preQueriedAllPackages: Set<String>? = null,
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        val installed = queryInstalledManagedPackages(HYPEROS_TELEMETRY_BLOAT_PKGS)
-            ?: return@withContext false to "Root package query failed/timed out; aborted without changing misight."
+        val allManaged = if (preQueriedAllPackages != null) {
+            preQueriedAllPackages
+        } else {
+            queryInstalledManagedPackages(HYPEROS_TELEMETRY_BLOAT_PKGS + LEGACY_GUARD_PROVIDER_PKG)?.toSet()
+                ?: return@withContext false to "Root package query failed/timed out; aborted without changing misight."
+        }
+        val installed = HYPEROS_TELEMETRY_BLOAT_PKGS.filter { it in allManaged }
         val out = mutableListOf<String>()
         val rc = ShellRunner.runRootStreaming(
             script = buildHyperOsBloatToggleScript(installed, freeze = freeze, stopNativeServices = true),
@@ -1526,24 +1525,28 @@ object HyperOsSuiteEngine {
             val (asOk, asMsg) = ensureHyperOsAutoStartAllowed(context)
             if (!asOk) autoStartNote = " ($asMsg)"
         }
-        if (freeze && ok && installed.isNotEmpty()) {
+        if (freeze && ok && installed.isNotEmpty() && LEGACY_GUARD_PROVIDER_PKG in allManaged) {
             // Re-enable guardprovider if disabled so MIUI APK verification stays intact.
-            val legacyGuard = queryInstalledManagedPackages(listOf(LEGACY_GUARD_PROVIDER_PKG)).orEmpty()
-            if (legacyGuard.isNotEmpty()) {
-                ShellRunner.runRootStreaming(
-                    buildHyperOsBloatToggleScript(legacyGuard, freeze = false, stopNativeServices = false),
-                    {},
-                    timeoutSeconds = 8L,
-                )
-            }
+            ShellRunner.runRootStreaming(
+                buildHyperOsBloatToggleScript(listOf(LEGACY_GUARD_PROVIDER_PKG), freeze = false, stopNativeServices = false),
+                {},
+                timeoutSeconds = 8L,
+            )
         }
         val baseMsg = out.lastOrNull { it.isNotBlank() } ?: if (ok) "Updated HyperOS telemetry daemons." else "Telemetry update failed (rc=$rc)."
         ok to (baseMsg + autoStartNote)
     }
 
-    suspend fun setHyperOsInterconnectFrozen(freeze: Boolean): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        val installed = queryInstalledManagedPackages(HYPEROS_INTERCONNECT_AI_PKGS)
-            ?: return@withContext false to "Root package query timed out."
+    suspend fun setHyperOsInterconnectFrozen(
+        freeze: Boolean,
+        preQueriedAllPackages: Set<String>? = null,
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val installed = if (preQueriedAllPackages != null) {
+            HYPEROS_INTERCONNECT_AI_PKGS.filter { it in preQueriedAllPackages }
+        } else {
+            queryInstalledManagedPackages(HYPEROS_INTERCONNECT_AI_PKGS)
+                ?: return@withContext false to "Root package query timed out."
+        }
         val out = mutableListOf<String>()
         val rc = ShellRunner.runRootStreaming(
             script = buildHyperOsBloatToggleScript(installed, freeze = freeze, stopNativeServices = false),
@@ -1602,17 +1605,27 @@ object HyperOsSuiteEngine {
     }
 
     suspend fun restoreAllHyperOsCoolDown(context: Context): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val allManaged = queryInstalledManagedPackages(
+            HYPEROS_TELEMETRY_BLOAT_PKGS + HYPEROS_INTERCONNECT_AI_PKGS + LEGACY_GUARD_PROVIDER_PKG,
+        )?.toSet()
         val (logOk, logMsg) = setHyperOsLogcatSilenced(false)
-        val (telOk, telMsg) = setHyperOsTelemetryFrozen(context, false)
-        val (icOk, icMsg) = setHyperOsInterconnectFrozen(false)
+        val (telOk, telMsg) = if (allManaged != null) {
+            setHyperOsTelemetryFrozen(context, false, preQueriedAllPackages = allManaged)
+        } else {
+            false to "Root package query failed/timed out; aborted without changing misight."
+        }
+        val (icOk, icMsg) = if (allManaged != null) {
+            setHyperOsInterconnectFrozen(false, preQueriedAllPackages = allManaged)
+        } else {
+            false to "Root package query timed out."
+        }
         // Re-enable guardprovider if disabled so MIUI APK verification stays intact.
-        val legacyGuard = queryInstalledManagedPackages(listOf(LEGACY_GUARD_PROVIDER_PKG))
-        var guardOk = legacyGuard != null
-        var guardMsg = if (legacyGuard == null) "guardprovider query failed" else ""
-        if (!legacyGuard.isNullOrEmpty()) {
+        var guardOk = allManaged != null
+        var guardMsg = if (allManaged == null) "guardprovider query failed" else ""
+        if (allManaged != null && LEGACY_GUARD_PROVIDER_PKG in allManaged) {
             val gOut = mutableListOf<String>()
             val gRc = ShellRunner.runRootStreaming(
-                buildHyperOsBloatToggleScript(legacyGuard, freeze = false, stopNativeServices = false),
+                buildHyperOsBloatToggleScript(listOf(LEGACY_GUARD_PROVIDER_PKG), freeze = false, stopNativeServices = false),
                 { gOut += it },
                 timeoutSeconds = 8L,
             )
@@ -1653,13 +1666,16 @@ object HyperOsSuiteEngine {
         }.trimEnd()
     }
 
-    internal fun parseSecurityCenterProbe(lines: List<String>): HyperOsSecurityCenterStatus {
+    internal fun parseSecurityCenterProbe(
+        lines: List<String>,
+        telemetryComponents: List<String> = SECURITY_CENTER_TELEMETRY_COMPONENTS,
+    ): HyperOsSecurityCenterStatus {
         val installed = lines.firstOrNull { it.startsWith("NAGI_SC_INST=") }
             ?.substringAfter('=')?.trim() == "1"
         if (!installed) {
             return HyperOsSecurityCenterStatus(
                 installed = false,
-                telemetryTotalCount = SECURITY_CENTER_TELEMETRY_COMPONENTS.size,
+                telemetryTotalCount = telemetryComponents.size,
                 loaded = true,
                 rootProbed = true,
             )
@@ -1684,7 +1700,7 @@ object HyperOsSuiteEngine {
             return fullComp in set || bare in set || "$SECURITY_CENTER_PKG/$bare" in set
         }
 
-        val telDisabled = SECURITY_CENTER_TELEMETRY_COMPONENTS.count { matchesSet(disabled, it) }
+        val telDisabled = telemetryComponents.count { matchesSet(disabled, it) }
         val beautyDisabled = matchesSet(disabled, SECURITY_CENTER_BEAUTY_COMPONENT)
         val wildEnabled = matchesSet(enabled, SECURITY_CENTER_WILD_TILE_COMPONENT) &&
             !matchesSet(disabled, SECURITY_CENTER_WILD_TILE_COMPONENT)
@@ -1693,7 +1709,7 @@ object HyperOsSuiteEngine {
             installed = true,
             versionName = ver,
             telemetryDisabledCount = telDisabled,
-            telemetryTotalCount = SECURITY_CENTER_TELEMETRY_COMPONENTS.size,
+            telemetryTotalCount = telemetryComponents.size,
             passportAdDisabled = adVal.equals("OFF", ignoreCase = true) || adVal == "0",
             beautyServiceDisabled = beautyDisabled,
             gpuTunerEnabled = gpuVal.equals("true", ignoreCase = true) || gpuVal == "1",
@@ -1704,10 +1720,13 @@ object HyperOsSuiteEngine {
         )
     }
 
-    fun buildSecurityCenterTelemetryScript(silence: Boolean): String {
+    fun buildSecurityCenterTelemetryScript(
+        silence: Boolean,
+        telemetryComponents: List<String> = SECURITY_CENTER_TELEMETRY_COMPONENTS,
+    ): String {
         val sb = StringBuilder()
         sb.appendLine("OK=0; FAIL=0; PM_OK=0; PM_FAIL=0; PM_DIS_OK=0; PM_DIS_FAIL=0")
-        SECURITY_CENTER_TELEMETRY_COMPONENTS.forEach { comp ->
+        telemetryComponents.forEach { comp ->
             val qComp = ShellRunner.shellQuote(comp)
             if (silence) {
                 sb.appendLine("if pm disable $qComp >/dev/null 2>&1 || pm disable-user --user 0 $qComp >/dev/null 2>&1; then OK=\$((OK+1)); PM_OK=\$((PM_OK+1)); else FAIL=\$((FAIL+1)); PM_FAIL=\$((PM_FAIL+1)); fi")
@@ -1724,7 +1743,7 @@ object HyperOsSuiteEngine {
         }
         sb.appendTrackedFooter(
             successMsg = if (silence) {
-                "Silenced $SECURITY_CENTER_PKG telemetry (${SECURITY_CENTER_TELEMETRY_COMPONENTS.size} components) and passport ads."
+                "Silenced $SECURITY_CENTER_PKG telemetry (${telemetryComponents.size} components) and passport ads."
             } else {
                 "Restored $SECURITY_CENTER_PKG telemetry components and passport ad flag."
             },
@@ -1775,10 +1794,12 @@ object HyperOsSuiteEngine {
         return sb.toString().trim()
     }
 
-    fun buildSecurityCenterRestoreStockScript(): String {
+    fun buildSecurityCenterRestoreStockScript(
+        telemetryComponents: List<String> = SECURITY_CENTER_TELEMETRY_COMPONENTS,
+    ): String {
         val sb = StringBuilder()
         sb.appendLine("OK=0; FAIL=0; PM_OK=0; PM_FAIL=0; PM_DIS_OK=0; PM_DIS_FAIL=0")
-        SECURITY_CENTER_TELEMETRY_COMPONENTS.forEach { comp ->
+        telemetryComponents.forEach { comp ->
             val qComp = ShellRunner.shellQuote(comp)
             sb.appendLine("if pm enable $qComp >/dev/null 2>&1; then OK=\$((OK+1)); PM_OK=\$((PM_OK+1)); else FAIL=\$((FAIL+1)); PM_FAIL=\$((PM_FAIL+1)); fi")
         }
@@ -1800,14 +1821,20 @@ object HyperOsSuiteEngine {
         context: Context,
         hasRoot: Boolean,
     ): HyperOsSecurityCenterStatus = withContext(Dispatchers.IO) {
+        val installedPm = runCatching {
+            context.packageManager.getPackageInfo(SECURITY_CENTER_PKG, 0)
+            true
+        }.getOrDefault(false)
+        val scComponents = if (installedPm) {
+            resolveInstalledComponents(context, SECURITY_CENTER_PKG, SECURITY_CENTER_TELEMETRY_COMPONENTS)
+        } else {
+            SECURITY_CENTER_TELEMETRY_COMPONENTS
+        }
+        resolvedSecurityCenterTelemetry = scComponents
         if (!hasRoot) {
-            val installed = runCatching {
-                context.packageManager.getPackageInfo(SECURITY_CENTER_PKG, 0)
-                true
-            }.getOrDefault(false)
             return@withContext HyperOsSecurityCenterStatus(
-                installed = installed,
-                telemetryTotalCount = SECURITY_CENTER_TELEMETRY_COMPONENTS.size,
+                installed = installedPm,
+                telemetryTotalCount = scComponents.size,
                 loaded = true,
                 rootProbed = false,
             )
@@ -1817,23 +1844,26 @@ object HyperOsSuiteEngine {
             timeoutSeconds = 10L,
         )
         if (rc != 0 || lines.none { it.startsWith("NAGI_SC_INST=") }) {
-            val (installedPm, verName) = readInstalledPackageVersion(context, SECURITY_CENTER_PKG)
+            val (fallbackInst, verName) = readInstalledPackageVersion(context, SECURITY_CENTER_PKG)
             return@withContext HyperOsSecurityCenterStatus(
-                installed = installedPm,
+                installed = fallbackInst,
                 versionName = verName,
-                telemetryTotalCount = SECURITY_CENTER_TELEMETRY_COMPONENTS.size,
+                telemetryTotalCount = scComponents.size,
                 lastError = "Security Center probe failed (exit $rc). Check root access and refresh.",
                 loaded = true,
                 rootProbed = true,
             )
         }
-        parseSecurityCenterProbe(lines)
+        parseSecurityCenterProbe(lines, telemetryComponents = scComponents)
     }
 
     suspend fun setSecurityCenterTelemetrySilenced(silence: Boolean): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val out = mutableListOf<String>()
         val rc = ShellRunner.runRootStreaming(
-            script = buildSecurityCenterTelemetryScript(silence),
+            script = buildSecurityCenterTelemetryScript(
+                silence = silence,
+                telemetryComponents = resolvedSecurityCenterTelemetry ?: SECURITY_CENTER_TELEMETRY_COMPONENTS,
+            ),
             onLine = { out += it },
             timeoutSeconds = 15L,
         )
@@ -1888,7 +1918,9 @@ object HyperOsSuiteEngine {
     suspend fun restoreSecurityCenterStock(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val out = mutableListOf<String>()
         val rc = ShellRunner.runRootStreaming(
-            script = buildSecurityCenterRestoreStockScript(),
+            script = buildSecurityCenterRestoreStockScript(
+                telemetryComponents = resolvedSecurityCenterTelemetry ?: SECURITY_CENTER_TELEMETRY_COMPONENTS,
+            ),
             onLine = { out += it },
             timeoutSeconds = 20L,
         )

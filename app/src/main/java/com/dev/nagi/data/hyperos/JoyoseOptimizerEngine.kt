@@ -686,9 +686,10 @@ done
             ""
         }
         val dumpCmd = if (includePackageDump) {
+            val scopedDump = HyperOsSuiteEngine.buildScopedPackageDumpShellCmd(JOYOSE_PKG)
             """
 echo "NAGI_DUMP_BEGIN"
-dumpsys package $JOYOSE_PKG 2>/dev/null | awk '/^Packages:/{p=1;print;next} p&&/^Hidden system packages:/{exit} p&&/^[A-Za-z]/{exit} p{print}' || true
+$scopedDump
 echo "NAGI_DUMP_END"
 """.trimIndent()
         } else {
@@ -739,9 +740,10 @@ echo "NAGI_DUMP_END"
             if (dumpCmd.isNotEmpty()) appendLine(dumpCmd)
         }
         val (rc, rawLines) = ShellRunner.runRootCaptureChecked(script, timeoutSeconds = 12L)
-        val kv = ShellRunner.parseRootTelemetryBatch(rawLines)
         val dumpStart = rawLines.indexOf("NAGI_DUMP_BEGIN")
         val dumpEnd = rawLines.indexOf("NAGI_DUMP_END")
+        val headerLines = if (dumpStart >= 0) rawLines.subList(0, dumpStart) else rawLines
+        val kv = ShellRunner.parseRootTelemetryBatch(headerLines)
         val dumpSlice = if (dumpStart >= 0 && dumpEnd > dumpStart) {
             rawLines.subList(dumpStart + 1, dumpEnd)
         } else {
@@ -834,7 +836,6 @@ echo "NAGI_DUMP_END"
                         versionCode = verCode,
                         dbExists = existingPath.isNotBlank(),
                         dbPath = existingPath,
-                        dbSizeBytes = maxOf(staged.smartPSize, staged.tegSize),
                         dbReadOnlyLocked = isPermReadOnly(staged.smartPPerm) || isPermReadOnly(staged.tegPerm),
                         backupExists = staged.smartPHasBak || staged.tegHasBak,
                         cloudReceiverDisabled = receiverDisabled,
@@ -875,7 +876,6 @@ echo "NAGI_DUMP_END"
                         versionCode = verCode,
                         dbExists = true,
                         dbPath = staged.tegPath,
-                        dbSizeBytes = staged.tegSize,
                         dbReadOnlyLocked = isPermReadOnly(staged.tegPerm),
                         backupExists = staged.tegHasBak,
                         cloudReceiverDisabled = receiverDisabled,
@@ -908,7 +908,6 @@ echo "NAGI_DUMP_END"
                         versionCode = verCode,
                         dbExists = true,
                         dbPath = staged.smartPPath,
-                        dbSizeBytes = staged.smartPSize,
                         dbReadOnlyLocked = isPermReadOnly(staged.smartPPerm),
                         backupExists = staged.smartPHasBak || staged.tegHasBak,
                         cloudReceiverDisabled = receiverDisabled,
@@ -949,7 +948,6 @@ echo "NAGI_DUMP_END"
                     versionCode = verCode,
                     dbExists = hasTeg || hasSmartP,
                     dbPath = staged.smartPPath.ifBlank { staged.tegPath },
-                    dbSizeBytes = maxOf(staged.smartPSize, staged.tegSize),
                     dbReadOnlyLocked = isPermReadOnly(staged.smartPPerm) || isPermReadOnly(staged.tegPerm),
                     backupExists = staged.smartPHasBak || staged.tegHasBak,
                     cloudReceiverDisabled = receiverDisabled,
