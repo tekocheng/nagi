@@ -1,0 +1,4 @@
+-keep class com.dev.nagi.data.shell.ShizukuShellService { *; }
+-keep interface com.dev.nagi.shizuku.** { *; }
+-keep class com.dev.nagi.shizuku.** { *; }
+-keepattributes *Annotation*,Signature
