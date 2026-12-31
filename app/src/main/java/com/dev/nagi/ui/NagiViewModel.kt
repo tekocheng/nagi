@@ -23,6 +23,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -244,6 +245,8 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshTabSlice(tab: NagiTab) {
         val myGen = refreshGen.incrementAndGet()
+        refreshJob?.cancel()
+        refreshJob = null
         val app = getApplication<Application>()
         val priv = _state.value.privilege
         _state.update { it.copy(loading = true) }
@@ -254,12 +257,12 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
                         .getOrElse { exc -> JoyoseStatusSnapshot(lastError = exc.message ?: "Joyose probe failed.", loaded = true, rootProbed = priv.hasRoot) }
                     if (refreshGen.get() == myGen) _state.update { it.copy(joyose = joyose, loading = false) }
                 }
-                NagiTab.POWER -> {
-                    val pkD = viewModelScope.async {
+                NagiTab.POWER -> coroutineScope {
+                    val pkD = async {
                         safeProbe("PowerKeeper probe failed") { HyperOsSuiteEngine.probePowerKeeper(app, priv.hasRoot) }
                             .getOrElse { exc -> HyperOsPowerKeeperStatus(lastError = exc.message ?: "PowerKeeper probe failed.", loaded = true, rootProbed = priv.hasRoot) }
                     }
-                    val coolD = viewModelScope.async {
+                    val coolD = async {
                         safeProbe("Cool-down probe failed") { HyperOsSuiteEngine.probeHyperOsCoolDown(app, priv.hasRoot) }
                             .getOrElse { exc -> HyperOsCoolDownStatus(lastError = exc.message ?: "Cool-down probe failed.", loaded = true, rootProbed = priv.hasRoot) }
                     }
@@ -267,12 +270,12 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
                     val cool = coolD.await()
                     if (refreshGen.get() == myGen) _state.update { it.copy(powerKeeper = pk, coolDown = cool, loading = false) }
                 }
-                NagiTab.DAEMON -> {
-                    val daemonD = viewModelScope.async {
+                NagiTab.DAEMON -> coroutineScope {
+                    val daemonD = async {
                         safeProbe("Daemon probe failed") { HyperOsSuiteEngine.probeSystemDaemon(app, priv.hasRoot) }
                             .getOrElse { exc -> HyperOsDaemonStatus(lastError = exc.message ?: "Daemon probe failed.", loaded = true, rootProbed = priv.hasRoot) }
                     }
-                    val scD = viewModelScope.async {
+                    val scD = async {
                         safeProbe("Security Center probe failed") { HyperOsSuiteEngine.probeSecurityCenter(app, priv.hasRoot) }
                             .getOrElse { exc -> HyperOsSecurityCenterStatus(lastError = exc.message ?: "Security Center probe failed.", loaded = true, rootProbed = priv.hasRoot) }
                     }
@@ -486,13 +489,28 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAdGuardDns(enable: Boolean) = runAction(NagiTab.ADS, requireRoot = false) {
-        val msa = _state.value.msa
         if (enable) {
-            if (!isAdGuardActive(msa.privateDnsMode, msa.privateDnsHost) && !prefs.contains(KEY_SAVED_DNS_MODE)) {
-                prefs.edit()
-                    .putString(KEY_SAVED_DNS_MODE, msa.privateDnsMode)
-                    .putString(KEY_SAVED_DNS_HOST, msa.privateDnsHost)
-                    .apply()
+            if (!prefs.contains(KEY_SAVED_DNS_MODE)) {
+                val (probeRc, probeLines) = withContext(Dispatchers.IO) {
+                    ShellRunner.runShellCaptureChecked(
+                        "echo \"NAGI_DNS_MODE=\$(settings get global private_dns_mode 2>/dev/null)\"; echo \"NAGI_DNS_HOST=\$(settings get global private_dns_specifier 2>/dev/null)\"",
+                        timeoutSeconds = 6L,
+                    )
+                }
+                if (probeRc == 0) {
+                    val liveMode = probeLines.firstOrNull { it.startsWith("NAGI_DNS_MODE=") }
+                        ?.substringAfter('=').orEmpty().trim().takeIf { it != "null" }.orEmpty()
+                    val liveHost = probeLines.firstOrNull { it.startsWith("NAGI_DNS_HOST=") }
+                        ?.substringAfter('=').orEmpty().trim().takeIf { it != "null" }.orEmpty()
+                    if (!isAdGuardActive(liveMode, liveHost)) {
+                        prefs.edit()
+                            .putString(KEY_SAVED_DNS_MODE, liveMode)
+                            .putString(KEY_SAVED_DNS_HOST, liveHost)
+                            .apply()
+                    }
+                } else {
+                    return@runAction false to "Could not read current Private DNS setting (exit $probeRc)."
+                }
             }
             val (rc, msg) = HyperOsSuiteEngine.setAdGuardPrivateDns(enable = true)
             (rc == 0) to msg

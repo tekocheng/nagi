@@ -12,13 +12,34 @@ android {
         applicationId = "com.dev.nagi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     androidResources {
         localeFilters += listOf("en")
+    }
+
+    val ksFile = System.getenv("NAGI_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+    val ksPass = System.getenv("NAGI_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val keyAliasEnv = System.getenv("NAGI_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val keyPassEnv = System.getenv("NAGI_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val anySigningEnv = listOf(ksFile, ksPass, keyAliasEnv, keyPassEnv).any { it != null }
+    val allSigningEnv = listOf(ksFile, ksPass, keyAliasEnv, keyPassEnv).all { it != null }
+    if (anySigningEnv && !allSigningEnv) {
+        error("Incomplete NAGI_* signing environment variables; set all four or none.")
+    }
+
+    signingConfigs {
+        if (allSigningEnv) {
+            create("release") {
+                storeFile = file(ksFile!!)
+                storePassword = ksPass
+                keyAlias = keyAliasEnv
+                keyPassword = keyPassEnv
+            }
+        }
     }
 
     buildTypes {
@@ -29,7 +50,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (allSigningEnv) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"

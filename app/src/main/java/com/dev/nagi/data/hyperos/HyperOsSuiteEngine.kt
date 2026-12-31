@@ -232,8 +232,8 @@ object HyperOsSuiteEngine {
         }
     }
 
-    private fun buildScopedPackageDumpShellCmd(pkg: String): String =
-        "dumpsys package ${ShellRunner.shellQuote(pkg)} 2>/dev/null | awk '/^Packages:/{p=1;print;next} p&&/^Hidden system packages:/{exit} p&&/^[A-Za-z]/{exit} p{print}' || true"
+    internal fun buildScopedPackageDumpShellCmd(pkg: String): String =
+        "dumpsys package ${ShellRunner.shellQuote(pkg)} 2>/dev/null | awk '/^Packages:/{p=1;print;next} p&&/^Hidden system packages:/{exit} p&&/^[A-Za-z]/{exit} p&&/versionName=/{print;next} p&&/^[[:space:]]+User 0:/{u=1;print;next} u&&/^[[:space:]]+User [1-9][0-9]*:/{exit} u&&/^[[:space:]]+(disabledComponents|enabledComponents):/{s=1;print;next} u&&s&&(/^[[:space:]]*\$/||/:/){s=0} u&&s{print}' || true"
 
     internal fun extractUser0PackageSection(dumpsysLines: List<String>): List<String> {
         val hasPackagesHeader = dumpsysLines.any { it.trim() == "Packages:" }
@@ -1509,17 +1509,7 @@ object HyperOsSuiteEngine {
         freeze: Boolean,
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val installed = queryInstalledManagedPackages(HYPEROS_TELEMETRY_BLOAT_PKGS)
-        if (installed == null) {
-            if (freeze) {
-                ShellRunner.runRootStreaming(
-                    script = buildHyperOsBloatToggleScript(emptyList(), freeze = true, stopNativeServices = true),
-                    onLine = {},
-                    timeoutSeconds = 8L,
-                )
-                return@withContext false to "Root package query timed out (stopped native misight)."
-            }
-            return@withContext false to "Root package query timed out."
-        }
+            ?: return@withContext false to "Root package query failed/timed out; aborted without changing misight."
         val out = mutableListOf<String>()
         val rc = ShellRunner.runRootStreaming(
             script = buildHyperOsBloatToggleScript(installed, freeze = freeze, stopNativeServices = true),
@@ -1528,10 +1518,15 @@ object HyperOsSuiteEngine {
         )
         val ok = rc == 0
         var autoStartNote = ""
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!freeze) {
             setTelemetryCoolDownBootEnabled(context, false)
-        } else if (ok && installed.isNotEmpty()) {
+        } else if (ok && installed.isNotEmpty() && !sp.contains(KEY_COOLDOWN_TELEMETRY_BOOT)) {
             setTelemetryCoolDownBootEnabled(context, true)
+            val (asOk, asMsg) = ensureHyperOsAutoStartAllowed(context)
+            if (!asOk) autoStartNote = " ($asMsg)"
+        }
+        if (freeze && ok && installed.isNotEmpty()) {
             // Re-enable guardprovider if disabled so MIUI APK verification stays intact.
             val legacyGuard = queryInstalledManagedPackages(listOf(LEGACY_GUARD_PROVIDER_PKG)).orEmpty()
             if (legacyGuard.isNotEmpty()) {
@@ -1541,8 +1536,6 @@ object HyperOsSuiteEngine {
                     timeoutSeconds = 8L,
                 )
             }
-            val (asOk, asMsg) = ensureHyperOsAutoStartAllowed(context)
-            if (!asOk) autoStartNote = " ($asMsg)"
         }
         val baseMsg = out.lastOrNull { it.isNotBlank() } ?: if (ok) "Updated HyperOS telemetry daemons." else "Telemetry update failed (rc=$rc)."
         ok to (baseMsg + autoStartNote)
@@ -1572,9 +1565,10 @@ object HyperOsSuiteEngine {
             timeoutSeconds = 8L,
         )
         var autoStartNote = ""
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!enable) {
             setKernelCoolDownBootEnabled(context, false)
-        } else if (rc == 0) {
+        } else if (rc == 0 && !sp.contains(KEY_COOLDOWN_KERNEL_BOOT)) {
             setKernelCoolDownBootEnabled(context, true)
             val (asOk, asMsg) = ensureHyperOsAutoStartAllowed(context)
             if (!asOk) autoStartNote = " ($asMsg)"
@@ -1608,26 +1602,38 @@ object HyperOsSuiteEngine {
     }
 
     suspend fun restoreAllHyperOsCoolDown(context: Context): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        val (logOk, _) = setHyperOsLogcatSilenced(false)
-        val (telOk, _) = setHyperOsTelemetryFrozen(context, false)
-        val (icOk, _) = setHyperOsInterconnectFrozen(false)
+        val (logOk, logMsg) = setHyperOsLogcatSilenced(false)
+        val (telOk, telMsg) = setHyperOsTelemetryFrozen(context, false)
+        val (icOk, icMsg) = setHyperOsInterconnectFrozen(false)
         // Re-enable guardprovider if disabled so MIUI APK verification stays intact.
-        val legacyGuard = queryInstalledManagedPackages(listOf(LEGACY_GUARD_PROVIDER_PKG)).orEmpty()
-        if (legacyGuard.isNotEmpty()) {
-            ShellRunner.runRootStreaming(
+        val legacyGuard = queryInstalledManagedPackages(listOf(LEGACY_GUARD_PROVIDER_PKG))
+        var guardOk = legacyGuard != null
+        var guardMsg = if (legacyGuard == null) "guardprovider query failed" else ""
+        if (!legacyGuard.isNullOrEmpty()) {
+            val gOut = mutableListOf<String>()
+            val gRc = ShellRunner.runRootStreaming(
                 buildHyperOsBloatToggleScript(legacyGuard, freeze = false, stopNativeServices = false),
-                {},
+                { gOut += it },
                 timeoutSeconds = 8L,
             )
+            guardOk = gRc == 0
+            if (!guardOk) guardMsg = gOut.lastOrNull { it.isNotBlank() } ?: "guardprovider restore failed (exit $gRc)"
         }
-        val (kOk, _) = setHyperOsKernelCoolDown(context, false)
+        val (kOk, kMsg) = setHyperOsKernelCoolDown(context, false)
         setTelemetryCoolDownBootEnabled(context, false)
         setKernelCoolDownBootEnabled(context, false)
-        val ok = logOk && telOk && icOk && kOk
-        ok to if (ok) {
-            "Restored HyperOS cool-down settings to stock."
+        val ok = logOk && telOk && icOk && guardOk && kOk
+        if (ok) {
+            true to "Restored HyperOS cool-down settings to stock."
         } else {
-            "Restore completed with warnings."
+            val firstErr = listOfNotNull(
+                if (!logOk) logMsg else null,
+                if (!telOk) telMsg else null,
+                if (!icOk) icMsg else null,
+                if (!guardOk) guardMsg else null,
+                if (!kOk) kMsg else null,
+            ).firstOrNull { it.isNotBlank() } ?: "unknown error"
+            false to "Restore completed with warnings: $firstErr"
         }
     }
 

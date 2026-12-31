@@ -8,4 +8,4 @@ Minimal offline HyperOS companion app split out from Kuro.
 - **Power (Root):** PowerKeeper presets, dynamic FPS cache cleanup, and HyperOS Cool-Down (logcat silencing, telemetry/interconnect freeze, ZRAM/WALT tuning) with independent `Reapply on boot` toggles.
 - **Daemon (Root):** `com.miui.daemon` telemetry silencer (keeps HyperOS 3 startup JobServices enabled so `MiuiPerfService` stays stable), MQS dump cleanup, and Security Center toggles.
 - **Ads (Root or Shizuku):** Xiaomi MSA/ad package manager with confirmation dialogs, plus AdGuard Private DNS (`dns.adguard-dns.com`) that saves and restores your previous Private DNS setting on toggle-off or stock restore.
-- **Build:** release preview APKs are R8-minified and debug-signed via GitHub Actions (`testDebugUnitTest lintDebug assembleRelease`).
+- **Build:** release APKs are R8-minified and signed via GitHub Actions secrets (`testDebugUnitTest lintDebug assembleRelease`).

@@ -137,4 +137,98 @@ class HyperOsEngineTest {
         assertEquals(1, bad.exitCode)
         assertEquals(listOf("raw error line"), bad.lines)
     }
+
+    @Test
+    fun coolDownProbeReportsPmFailureAndParsesSuccess() {
+        val okLines = listOf(
+            "NAGI_LOG_SIL=13",
+            "NAGI_MISIGHT=stopped",
+            "NAGI_VMISIGHT=",
+            "NAGI_MISIGHT_PROP=false",
+            "NAGI_PC=0",
+            "NAGI_BAK=1",
+            "NAGI_WALT_AVAIL=1",
+            "NAGI_WALT_COOL=1",
+            "NAGI_ALL_BEGIN",
+            "package:com.miui.analytics",
+            "NAGI_ALL_OK=1",
+            "NAGI_ALL_END",
+            "NAGI_DIS_BEGIN",
+            "package:com.miui.analytics",
+            "NAGI_DIS_OK=1",
+            "NAGI_DIS_END",
+        )
+        val ok = HyperOsSuiteEngine.parseHyperOsCoolDownProbe(okLines, kernelBootEnabled = true, telemetryBootEnabled = false)
+        assertEquals("", ok.lastError)
+        assertEquals(1, ok.telemetryInstalledCount)
+        assertEquals(1, ok.telemetryDisabledCount)
+        assertTrue(ok.isKernelCoolActive)
+        assertFalse(ok.telemetryBootEnabled)
+
+        val failLines = okLines.map { if (it == "NAGI_ALL_OK=1") "NAGI_ALL_OK=0" else it }
+        val failed = HyperOsSuiteEngine.parseHyperOsCoolDownProbe(failLines, kernelBootEnabled = false)
+        assertTrue(failed.lastError.isNotBlank())
+    }
+
+    @Test
+    fun mergeHyperOsCloudEntriesPrefersSmartPOverrideOnTieOrNewer() {
+        val cloud = listOf(
+            JoyoseOptimizerEngine.ParsedCloudConfigEntry(
+                configName = "booster_config",
+                groupName = "booster_config",
+                enabled = true,
+                version = 100L,
+                paramsJson = """{"a":1}""",
+            ),
+            JoyoseOptimizerEngine.ParsedCloudConfigEntry(
+                configName = "other_cfg",
+                groupName = "other_cfg",
+                enabled = true,
+                version = 200L,
+                paramsJson = """{"b":2}""",
+            ),
+        )
+        val smartP = listOf(
+            JoyoseOptimizerEngine.ParsedCloudConfigEntry(
+                configName = "booster_config",
+                groupName = "booster_config",
+                enabled = false,
+                version = 100L,
+                paramsJson = """{"a":2}""",
+            ),
+        )
+        val merged = JoyoseOptimizerEngine.mergeHyperOsCloudEntries(smartP, cloud)
+        assertEquals(2, merged.size)
+        val booster = merged.first { it.configName == "booster_config" }
+        assertTrue(booster.fromSmartPOverride)
+        assertFalse(booster.enabled)
+        assertEquals("""{"a":2}""", booster.paramsJson)
+        assertTrue(merged.any { it.configName == "other_cfg" && !it.fromSmartPOverride })
+    }
+
+    @Test
+    fun parseDisabledComponentsStopsAtPermissionHeadersAndUser10() {
+        val dump = listOf(
+            "Packages:",
+            "  User 0: installed=true enabled=3",
+            "    disabledComponents:",
+            "      com.miui.systemAdSolution.splashscreen.SplashScreenService",
+            "    install permissions:",
+            "      android.permission.INTERNET: granted=true",
+            "    enabledComponents:",
+            "      com.example.EnabledOnly",
+            "  User 10: installed=true enabled=0",
+            "    disabledComponents:",
+            "      com.wrong.User10Service",
+        )
+        val disabled = HyperOsSuiteEngine.parseDisabledComponentNames(dump, HyperOsSuiteEngine.MSA_GLOBAL_PKG)
+        assertTrue("com.miui.systemAdSolution.splashscreen.SplashScreenService" in disabled)
+        assertFalse("com.example.EnabledOnly" in disabled)
+        assertFalse("com.wrong.User10Service" in disabled)
+        assertFalse(disabled.any { it.contains("INTERNET") })
+
+        val cmd = HyperOsSuiteEngine.buildScopedPackageDumpShellCmd(HyperOsSuiteEngine.MSA_GLOBAL_PKG)
+        assertTrue(cmd.contains("disabledComponents|enabledComponents"))
+        assertTrue(cmd.contains("User [1-9][0-9]*:"))
+    }
 }

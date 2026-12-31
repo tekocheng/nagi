@@ -1322,6 +1322,9 @@ fi
                 val opDir = allocateOpDir(resolvedContext)
                 try {
                     val staged = stageAllJoyoseDbs(opDir, stopJoyoseFirst = false, includePackageDump = false)
+                    if (staged.stageErr) {
+                        return@withLock false to "Failed to stage Joyose database cleanly (aborted read-only lock)."
+                    }
                     val hasTeg = staged.tegPath.isNotBlank() && staged.tegFile.isFile && staged.tegFile.length() > 0L
                     val hasSmartP = staged.smartPPath.isNotBlank() && staged.smartPFile.isFile && staged.smartPFile.length() > 0L
                     val (tegHasCloud, tegEntries) = if (hasTeg) inspectDbCloudTable(staged.tegFile) else (false to emptyList())
@@ -1501,11 +1504,12 @@ fi
                     done
                 """.trimIndent()
                 val (findRc, bakPaths) = ShellRunner.runRootCaptureChecked(findBackupScript, timeoutSeconds = 6L)
-                if (findRc == 0) {
-                    for (bakPath in bakPaths.map { it.trim() }.filter { it.isNotEmpty() }) {
-                        verifyBackupIntegrity(resolvedContext, bakPath)?.let { err ->
-                            return@withLock false to err
-                        }
+                if (findRc != 0) {
+                    return@withLock false to "Failed to locate Joyose backups (exit $findRc); restore aborted."
+                }
+                for (bakPath in bakPaths.map { it.trim() }.filter { it.isNotEmpty() }) {
+                    verifyBackupIntegrity(resolvedContext, bakPath)?.let { err ->
+                        return@withLock false to err
                     }
                 }
             }

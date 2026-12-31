@@ -28,12 +28,35 @@ jobs:
         with:
           gradle-version: "9.7.1"
 
-      - name: Test, lint, and build release APK (debug-signed)
+      - name: Decode release keystore
+        env:
+          NAGI_KEYSTORE_BASE64: ${{ secrets.NAGI_KEYSTORE_BASE64 }}
+          NAGI_KEYSTORE_PASSWORD: ${{ secrets.NAGI_KEYSTORE_PASSWORD }}
+          NAGI_KEY_ALIAS: ${{ secrets.NAGI_KEY_ALIAS }}
+          NAGI_KEY_PASSWORD: ${{ secrets.NAGI_KEY_PASSWORD }}
+        run: |
+          if [ -z "$NAGI_KEYSTORE_BASE64" ] || [ -z "$NAGI_KEYSTORE_PASSWORD" ] || [ -z "$NAGI_KEY_ALIAS" ] || [ -z "$NAGI_KEY_PASSWORD" ]; then
+            echo "::error::Missing one or more NAGI_* signing secrets."
+            exit 1
+          fi
+          printf '%s' "$NAGI_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$RUNNER_TEMP/nagi-release.jks"
+          chmod 600 "$RUNNER_TEMP/nagi-release.jks"
+
+      - name: Test, lint, and build signed release APK
+        env:
+          NAGI_KEYSTORE_FILE: ${{ runner.temp }}/nagi-release.jks
+          NAGI_KEYSTORE_PASSWORD: ${{ secrets.NAGI_KEYSTORE_PASSWORD }}
+          NAGI_KEY_ALIAS: ${{ secrets.NAGI_KEY_ALIAS }}
+          NAGI_KEY_PASSWORD: ${{ secrets.NAGI_KEY_PASSWORD }}
         run: gradle --no-daemon --console=plain testDebugUnitTest lintDebug assembleRelease
+
+      - name: Remove decoded keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nagi-release.jks"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nagi-release-preview-apk
+          name: nagi-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
