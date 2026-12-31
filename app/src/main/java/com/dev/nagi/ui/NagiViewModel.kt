@@ -13,12 +13,15 @@ import com.dev.nagi.data.hyperos.HyperOsSuiteEngine
 import com.dev.nagi.data.hyperos.JoyoseOptimizerEngine
 import com.dev.nagi.data.hyperos.JoyosePreset
 import com.dev.nagi.data.hyperos.JoyoseStatusSnapshot
+import com.dev.nagi.data.hyperos.ThemePreference
 import com.dev.nagi.data.hyperos.XiaomiMsaAdBlockStatus
 import com.dev.nagi.data.shell.PrivilegeMode
 import com.dev.nagi.data.shell.ShellRunner
 import com.dev.nagi.data.shell.ShizukuBridge
 import com.dev.nagi.data.shell.ShizukuStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 enum class NagiTab(val label: String) {
     JOYOSE("Joyose"),
@@ -34,17 +38,30 @@ enum class NagiTab(val label: String) {
     ADS("Ads"),
 }
 
+enum class NagiConfirmAction {
+    WIPE_JOYOSE_ROW,
+    RESTORE_JOYOSE_STOCK,
+    RESTORE_ALL_COOLDOWN,
+    RESTORE_SECURITY_CENTER,
+    BLOCK_ALL_ADS,
+    RESTORE_ALL_ADS,
+}
+
 data class NagiUiState(
+    val setupCompleted: Boolean = false,
+    val wizardStep: Int = 0,
     val activeTab: NagiTab = NagiTab.JOYOSE,
     val privilege: PrivilegeMode = PrivilegeMode.NONE,
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_INSTALLED,
     val checkingAccess: Boolean = true,
-    val darkTheme: Boolean? = null,
+    val themePref: ThemePreference = ThemePreference.SYSTEM,
     val loading: Boolean = false,
     val busy: Boolean = false,
     val banner: String = "",
     val isBannerError: Boolean = false,
     val logLines: List<String> = emptyList(),
+    val logTotalCount: Int = 0,
+    val pendingConfirm: NagiConfirmAction? = null,
     val joyose: JoyoseStatusSnapshot = JoyoseStatusSnapshot(),
     val powerKeeper: HyperOsPowerKeeperStatus = HyperOsPowerKeeperStatus(),
     val coolDown: HyperOsCoolDownStatus = HyperOsCoolDownStatus(),
@@ -54,10 +71,14 @@ data class NagiUiState(
 )
 
 class NagiViewModel(application: Application) : AndroidViewModel(application) {
-    private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = application.getSharedPreferences(HyperOsSuiteEngine.PREFS_NAME, Context.MODE_PRIVATE)
+    private val refreshGen = AtomicLong(0L)
+    private var refreshJob: Job? = null
+
     private val _state = MutableStateFlow(
         NagiUiState(
-            darkTheme = if (prefs.contains(KEY_DARK_THEME)) prefs.getBoolean(KEY_DARK_THEME, true) else null,
+            setupCompleted = prefs.getBoolean(KEY_SETUP_COMPLETED, false),
+            themePref = readInitialThemePref(),
         ),
     )
     val state: StateFlow<NagiUiState> = _state.asStateFlow()
@@ -71,17 +92,71 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         ShizukuBridge.setOnStateChangedListener(null)
+        refreshJob?.cancel()
         super.onCleared()
+    }
+
+    private fun readInitialThemePref(): ThemePreference {
+        val stored = prefs.getString(KEY_THEME_PREF, null)
+        if (stored != null) {
+            return ThemePreference.entries.firstOrNull { it.name == stored } ?: ThemePreference.SYSTEM
+        }
+        if (prefs.contains(KEY_LEGACY_DARK_THEME)) {
+            return if (prefs.getBoolean(KEY_LEGACY_DARK_THEME, true)) ThemePreference.DARK else ThemePreference.LIGHT
+        }
+        return ThemePreference.SYSTEM
+    }
+
+    fun setThemePreference(pref: ThemePreference) {
+        prefs.edit().putString(KEY_THEME_PREF, pref.name).apply()
+        _state.update { it.copy(themePref = pref) }
+    }
+
+    fun cycleTheme(currentlyDark: Boolean) {
+        val next = if (currentlyDark) ThemePreference.LIGHT else ThemePreference.DARK
+        setThemePreference(next)
+    }
+
+    fun setWizardStep(step: Int) {
+        _state.update { it.copy(wizardStep = step.coerceIn(0, 2)) }
+    }
+
+    fun openSetupWizard() {
+        _state.update { it.copy(setupCompleted = false, wizardStep = 0) }
+    }
+
+    fun completeSetupWizard() {
+        prefs.edit().putBoolean(KEY_SETUP_COMPLETED, true).apply()
+        _state.update { it.copy(setupCompleted = true, wizardStep = 0) }
     }
 
     fun selectTab(tab: NagiTab) {
         _state.update { it.copy(activeTab = tab) }
     }
 
-    fun toggleTheme(currentlyDark: Boolean) {
-        val next = !currentlyDark
-        prefs.edit().putBoolean(KEY_DARK_THEME, next).apply()
-        _state.update { it.copy(darkTheme = next) }
+    fun requestConfirm(action: NagiConfirmAction) {
+        _state.update { it.copy(pendingConfirm = action) }
+    }
+
+    fun dismissConfirm() {
+        _state.update { it.copy(pendingConfirm = null) }
+    }
+
+    fun executePendingConfirm() {
+        val action = _state.value.pendingConfirm ?: return
+        _state.update { it.copy(pendingConfirm = null) }
+        when (action) {
+            NagiConfirmAction.WIPE_JOYOSE_ROW -> applyJoyosePreset(JoyosePreset.WIPE_BOOSTER_ROW)
+            NagiConfirmAction.RESTORE_JOYOSE_STOCK -> restoreJoyoseStock()
+            NagiConfirmAction.RESTORE_ALL_COOLDOWN -> restoreAllCoolDown()
+            NagiConfirmAction.RESTORE_SECURITY_CENTER -> restoreSecurityCenterStock()
+            NagiConfirmAction.BLOCK_ALL_ADS -> blockAllAds()
+            NagiConfirmAction.RESTORE_ALL_ADS -> restoreAllAds()
+        }
+    }
+
+    fun dismissBanner() {
+        _state.update { it.copy(banner = "") }
     }
 
     fun requestShizukuPermission() {
@@ -91,37 +166,137 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshAll(forceRootProbe: Boolean = true) {
-        viewModelScope.launch {
+        val myGen = refreshGen.incrementAndGet()
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _state.update { it.copy(checkingAccess = true, loading = true) }
-            val app = getApplication<Application>()
-            val (priv, shz) = withContext(Dispatchers.IO) {
-                ShellRunner.detectPrivilegeMode(forceRootProbe = forceRootProbe) to ShizukuBridge.status.value
-            }
-            val joyoseD = async { JoyoseOptimizerEngine.probeJoyoseStatus(app, priv.hasRoot) }
-            val pkD = async { HyperOsSuiteEngine.probePowerKeeper(app, priv.hasRoot) }
-            val coolD = async { HyperOsSuiteEngine.probeHyperOsCoolDown(app, priv.hasRoot) }
-            val daemonD = async { HyperOsSuiteEngine.probeSystemDaemon(app, priv.hasRoot) }
-            val scD = async { HyperOsSuiteEngine.probeSecurityCenter(app, priv.hasRoot) }
-            val msaD = async { HyperOsSuiteEngine.probeXiaomiMsaStatus(app, priv.hasShell, priv.hasRoot) }
+            try {
+                val app = getApplication<Application>()
+                val (priv, shz) = withContext(Dispatchers.IO) {
+                    ShellRunner.detectPrivilegeMode(forceRootProbe = forceRootProbe) to ShizukuBridge.status.value
+                }
+                if (refreshGen.get() != myGen) return@launch
 
-            _state.update {
-                it.copy(
-                    privilege = priv,
-                    shizukuStatus = shz,
-                    checkingAccess = false,
-                    loading = false,
-                    joyose = joyoseD.await(),
-                    powerKeeper = pkD.await(),
-                    coolDown = coolD.await(),
-                    daemon = daemonD.await(),
-                    securityCenter = scD.await(),
-                    msa = msaD.await(),
-                )
+                val joyoseD = async {
+                    safeProbe("Joyose probe failed") { JoyoseOptimizerEngine.probeJoyoseStatus(app, priv.hasRoot) }
+                        .getOrElse { exc -> JoyoseStatusSnapshot(lastError = exc.message ?: "Joyose probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                }
+                val pkD = async {
+                    safeProbe("PowerKeeper probe failed") { HyperOsSuiteEngine.probePowerKeeper(app, priv.hasRoot) }
+                        .getOrElse { exc -> HyperOsPowerKeeperStatus(lastError = exc.message ?: "PowerKeeper probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                }
+                val coolD = async {
+                    safeProbe("Cool-down probe failed") { HyperOsSuiteEngine.probeHyperOsCoolDown(app, priv.hasRoot) }
+                        .getOrElse { exc -> HyperOsCoolDownStatus(lastError = exc.message ?: "Cool-down probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                }
+                val daemonD = async {
+                    safeProbe("Daemon probe failed") { HyperOsSuiteEngine.probeSystemDaemon(app, priv.hasRoot) }
+                        .getOrElse { exc -> HyperOsDaemonStatus(lastError = exc.message ?: "Daemon probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                }
+                val scD = async {
+                    safeProbe("Security Center probe failed") { HyperOsSuiteEngine.probeSecurityCenter(app, priv.hasRoot) }
+                        .getOrElse { exc -> HyperOsSecurityCenterStatus(lastError = exc.message ?: "Security Center probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                }
+                val msaD = async {
+                    safeProbe("MSA probe failed") { HyperOsSuiteEngine.probeXiaomiMsaStatus(app, priv.hasShell, priv.hasRoot) }
+                        .getOrElse { exc -> XiaomiMsaAdBlockStatus(lastError = exc.message ?: "Ad package probe failed.", loaded = true, shellProbed = priv.hasShell, rootProbed = priv.hasRoot) }
+                }
+
+                val joyose = joyoseD.await()
+                val pk = pkD.await()
+                val cool = coolD.await()
+                val daemon = daemonD.await()
+                val sc = scD.await()
+                val msa = msaD.await()
+                if (refreshGen.get() != myGen) return@launch
+
+                _state.update {
+                    it.copy(
+                        privilege = priv,
+                        shizukuStatus = shz,
+                        checkingAccess = false,
+                        loading = false,
+                        joyose = joyose,
+                        powerKeeper = pk,
+                        coolDown = cool,
+                        daemon = daemon,
+                        securityCenter = sc,
+                        msa = msa,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (refreshGen.get() == myGen) {
+                    _state.update { it.copy(checkingAccess = false, loading = false) }
+                    report(t.message?.takeIf { it.isNotBlank() } ?: "Refresh failed.", isError = true)
+                }
             }
         }
     }
 
+    private suspend fun refreshTabSlice(tab: NagiTab) {
+        val myGen = refreshGen.incrementAndGet()
+        val app = getApplication<Application>()
+        val priv = _state.value.privilege
+        _state.update { it.copy(loading = true) }
+        try {
+            when (tab) {
+                NagiTab.JOYOSE -> {
+                    val joyose = safeProbe("Joyose probe failed") { JoyoseOptimizerEngine.probeJoyoseStatus(app, priv.hasRoot) }
+                        .getOrElse { exc -> JoyoseStatusSnapshot(lastError = exc.message ?: "Joyose probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                    if (refreshGen.get() == myGen) _state.update { it.copy(joyose = joyose, loading = false) }
+                }
+                NagiTab.POWER -> {
+                    val pkD = viewModelScope.async {
+                        safeProbe("PowerKeeper probe failed") { HyperOsSuiteEngine.probePowerKeeper(app, priv.hasRoot) }
+                            .getOrElse { exc -> HyperOsPowerKeeperStatus(lastError = exc.message ?: "PowerKeeper probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                    }
+                    val coolD = viewModelScope.async {
+                        safeProbe("Cool-down probe failed") { HyperOsSuiteEngine.probeHyperOsCoolDown(app, priv.hasRoot) }
+                            .getOrElse { exc -> HyperOsCoolDownStatus(lastError = exc.message ?: "Cool-down probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                    }
+                    val pk = pkD.await()
+                    val cool = coolD.await()
+                    if (refreshGen.get() == myGen) _state.update { it.copy(powerKeeper = pk, coolDown = cool, loading = false) }
+                }
+                NagiTab.DAEMON -> {
+                    val daemonD = viewModelScope.async {
+                        safeProbe("Daemon probe failed") { HyperOsSuiteEngine.probeSystemDaemon(app, priv.hasRoot) }
+                            .getOrElse { exc -> HyperOsDaemonStatus(lastError = exc.message ?: "Daemon probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                    }
+                    val scD = viewModelScope.async {
+                        safeProbe("Security Center probe failed") { HyperOsSuiteEngine.probeSecurityCenter(app, priv.hasRoot) }
+                            .getOrElse { exc -> HyperOsSecurityCenterStatus(lastError = exc.message ?: "Security Center probe failed.", loaded = true, rootProbed = priv.hasRoot) }
+                    }
+                    val daemon = daemonD.await()
+                    val sc = scD.await()
+                    if (refreshGen.get() == myGen) _state.update { it.copy(daemon = daemon, securityCenter = sc, loading = false) }
+                }
+                NagiTab.ADS -> {
+                    val msa = safeProbe("MSA probe failed") { HyperOsSuiteEngine.probeXiaomiMsaStatus(app, priv.hasShell, priv.hasRoot) }
+                        .getOrElse { exc -> XiaomiMsaAdBlockStatus(lastError = exc.message ?: "Ad package probe failed.", loaded = true, shellProbed = priv.hasShell, rootProbed = priv.hasRoot) }
+                    if (refreshGen.get() == myGen) _state.update { it.copy(msa = msa, loading = false) }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            if (refreshGen.get() == myGen) _state.update { it.copy(loading = false) }
+        }
+    }
+
+    private suspend inline fun <T> safeProbe(fallbackMsg: String, block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(t.message?.takeIf { it.isNotBlank() } ?: fallbackMsg, t))
+        }
+
     private fun runAction(
+        tab: NagiTab,
         requireRoot: Boolean = true,
         block: suspend (Application) -> Pair<Boolean, String>,
     ) {
@@ -139,143 +314,211 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(busy = true, banner = "") }
             try {
                 val (ok, msg) = block(getApplication())
-                report(msg, isError = !ok)
+                val finalMsg = msg.trim().ifBlank { if (ok) "Done." else "Action failed." }
+                report(finalMsg, isError = !ok)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
-                report(t.message ?: "Action failed.", isError = true)
+                report(t.message?.takeIf { it.isNotBlank() } ?: "Action failed.", isError = true)
             } finally {
                 _state.update { it.copy(busy = false) }
-                refreshAll(forceRootProbe = false)
+                refreshTabSlice(tab)
             }
         }
     }
 
     private fun report(message: String, isError: Boolean) {
-        val clean = message.trim()
-        if (clean.isEmpty()) return
+        val clean = message.trim().ifBlank { if (isError) "Action failed." else "Done." }
         _state.update {
+            val nextTotal = it.logTotalCount + 1
             it.copy(
                 banner = clean,
                 isBannerError = isError,
-                logLines = (it.logLines + clean).takeLast(50),
+                logLines = (it.logLines + clean).takeLast(MAX_LOG_LINES),
+                logTotalCount = nextTotal,
             )
         }
     }
 
     fun clearLog() {
-        _state.update { it.copy(logLines = emptyList(), banner = "") }
+        _state.update { it.copy(logLines = emptyList(), logTotalCount = 0, banner = "") }
     }
 
     // Joyose actions
-    fun applyJoyosePreset(preset: JoyosePreset) = runAction { app ->
+    fun applyJoyosePreset(preset: JoyosePreset) = runAction(NagiTab.JOYOSE) { app ->
         JoyoseOptimizerEngine.applyPreset(
             context = app,
             preset = preset,
-            asoulActive = false,
             keepReadOnlyLock = _state.value.joyose.dbReadOnlyLocked,
         )
     }
 
-    fun setJoyoseSyncLocked(lock: Boolean) = runAction {
+    fun setJoyoseSyncLocked(lock: Boolean) = runAction(NagiTab.JOYOSE) {
         JoyoseOptimizerEngine.setCloudSyncComponentsLocked(lock)
     }
 
-    fun setJoyoseDbReadOnly(lock: Boolean) = runAction { app ->
+    fun setJoyoseDbReadOnly(lock: Boolean) = runAction(NagiTab.JOYOSE) { app ->
         JoyoseOptimizerEngine.setDbReadOnlyLocked(lock, app)
     }
 
-    fun restoreJoyoseStock() = runAction {
-        JoyoseOptimizerEngine.restoreStockBackupAndUnlock()
+    fun restoreJoyoseStock() = runAction(NagiTab.JOYOSE) { app ->
+        JoyoseOptimizerEngine.restoreStockBackupAndUnlock(app)
     }
 
     // PowerKeeper & Cool-Down actions
-    fun applyPowerKeeperPreset(preset: HyperOsPowerKeeperPreset) = runAction {
+    fun applyPowerKeeperPreset(preset: HyperOsPowerKeeperPreset) = runAction(NagiTab.POWER) {
         HyperOsSuiteEngine.applyPowerKeeperPreset(preset)
     }
 
-    fun clearPowerKeeperDfps() = runAction {
+    fun clearPowerKeeperDfps() = runAction(NagiTab.POWER) {
         HyperOsSuiteEngine.clearPowerKeeperDfpsCache()
     }
 
-    fun applySafeCoolDown() = runAction { app ->
+    fun applySafeCoolDown() = runAction(NagiTab.POWER) { app ->
         HyperOsSuiteEngine.applySafeHyperOsCoolDown(app)
     }
 
-    fun restoreAllCoolDown() = runAction { app ->
+    fun restoreAllCoolDown() = runAction(NagiTab.POWER) { app ->
         HyperOsSuiteEngine.restoreAllHyperOsCoolDown(app)
     }
 
-    fun setLogcatSilenced(silence: Boolean) = runAction {
+    fun setLogcatSilenced(silence: Boolean) = runAction(NagiTab.POWER) {
         HyperOsSuiteEngine.setHyperOsLogcatSilenced(silence)
     }
 
-    fun setTelemetryFrozen(freeze: Boolean) = runAction { app ->
+    fun setTelemetryFrozen(freeze: Boolean) = runAction(NagiTab.POWER) { app ->
         HyperOsSuiteEngine.setHyperOsTelemetryFrozen(app, freeze)
     }
 
-    fun setKernelCoolDown(enable: Boolean) = runAction { app ->
+    fun setKernelCoolDown(enable: Boolean) = runAction(NagiTab.POWER) { app ->
         HyperOsSuiteEngine.setHyperOsKernelCoolDown(app, enable)
     }
 
-    fun setInterconnectFrozen(freeze: Boolean) = runAction {
+    fun setInterconnectFrozen(freeze: Boolean) = runAction(NagiTab.POWER) {
         HyperOsSuiteEngine.setHyperOsInterconnectFrozen(freeze)
     }
 
+    fun setTelemetryBootEnabled(enabled: Boolean) {
+        HyperOsSuiteEngine.setTelemetryCoolDownBootEnabled(getApplication(), enabled)
+        _state.update { it.copy(coolDown = it.coolDown.copy(telemetryBootEnabled = enabled)) }
+        report(
+            if (enabled) "Telemetry cool-down will reapply on boot." else "Telemetry boot reapply disabled.",
+            isError = false,
+        )
+    }
+
+    fun setKernelBootEnabled(enabled: Boolean) {
+        HyperOsSuiteEngine.setKernelCoolDownBootEnabled(getApplication(), enabled)
+        _state.update { it.copy(coolDown = it.coolDown.copy(kernelBootEnabled = enabled)) }
+        report(
+            if (enabled) "ZRAM/WALT cool-down will reapply on boot." else "ZRAM/WALT boot reapply disabled.",
+            isError = false,
+        )
+    }
+
     // System Daemon & Security Center actions
-    fun setDaemonSilenced(silence: Boolean) = runAction {
+    fun setDaemonSilenced(silence: Boolean) = runAction(NagiTab.DAEMON) {
         HyperOsSuiteEngine.setSystemDaemonTelemetrySilenced(silence)
     }
 
-    fun clearMqsLogs() = runAction {
+    fun clearMqsLogs() = runAction(NagiTab.DAEMON) {
         HyperOsSuiteEngine.clearMqsDumpLogs()
     }
 
-    fun setSecurityTelemetrySilenced(silence: Boolean) = runAction {
+    fun setSecurityTelemetrySilenced(silence: Boolean) = runAction(NagiTab.DAEMON) {
         HyperOsSuiteEngine.setSecurityCenterTelemetrySilenced(silence)
     }
 
-    fun setSecurityBeautyDisabled(disable: Boolean) = runAction {
+    fun setSecurityBeautyDisabled(disable: Boolean) = runAction(NagiTab.DAEMON) {
         HyperOsSuiteEngine.setSecurityCenterBeautyDisabled(disable)
     }
 
-    fun setSecurityGpuTuner(enable: Boolean) = runAction {
+    fun setSecurityGpuTuner(enable: Boolean) = runAction(NagiTab.DAEMON) {
         HyperOsSuiteEngine.setSecurityCenterGpuTuner(enable)
     }
 
-    fun setSecurityWildModeTile(enable: Boolean) = runAction {
+    fun setSecurityWildModeTile(enable: Boolean) = runAction(NagiTab.DAEMON) {
         HyperOsSuiteEngine.setSecurityCenterWildModeTile(enable)
     }
 
-    fun setSecurityVisionEnhance(enable: Boolean) = runAction {
+    fun setSecurityVisionEnhance(enable: Boolean) = runAction(NagiTab.DAEMON) {
         HyperOsSuiteEngine.setSecurityCenterVisionEnhance(enable)
     }
 
-    fun restoreSecurityCenterStock() = runAction {
+    fun restoreSecurityCenterStock() = runAction(NagiTab.DAEMON) {
         HyperOsSuiteEngine.restoreSecurityCenterStock()
     }
 
     // MSA Ad Blocker actions
-    fun setAdPackageEnabled(pkg: String, enable: Boolean) = runAction(requireRoot = false) {
+    fun setAdPackageEnabled(pkg: String, enable: Boolean) = runAction(NagiTab.ADS, requireRoot = false) {
         HyperOsSuiteEngine.setSingleXiaomiAdPackageEnabled(pkg, enable, _state.value.privilege.hasRoot)
     }
 
-    fun blockAllAds() = runAction(requireRoot = false) {
+    fun blockAllAds() = runAction(NagiTab.ADS, requireRoot = false) {
         val installed = _state.value.msa.packages.filter { it.installed }.map { it.packageName }
         HyperOsSuiteEngine.blockAllXiaomiAds(installed, _state.value.privilege.hasRoot)
     }
 
-    fun restoreAllAds() = runAction(requireRoot = false) {
-        val installed = _state.value.msa.packages.filter { it.installed }.map { it.packageName }
-        val (rc, msg) = HyperOsSuiteEngine.restoreAllXiaomiAds(installed, _state.value.privilege.hasRoot)
+    fun restoreAllAds() = runAction(NagiTab.ADS, requireRoot = false) {
+        val msa = _state.value.msa
+        val installed = msa.packages.filter { it.installed }.map { it.packageName }
+        val adGuardActive = isAdGuardActive(msa.privateDnsMode, msa.privateDnsHost)
+        val hasSavedDns = prefs.contains(KEY_SAVED_DNS_MODE)
+        val priorMode = prefs.getString(KEY_SAVED_DNS_MODE, "").orEmpty()
+        val priorHost = prefs.getString(KEY_SAVED_DNS_HOST, "").orEmpty()
+        val shouldRestoreDns = adGuardActive || hasSavedDns
+        val (rc, msg) = HyperOsSuiteEngine.restoreAllXiaomiAds(
+            installedAdPackages = installed,
+            hasRoot = _state.value.privilege.hasRoot,
+            restorePrivateDns = shouldRestoreDns,
+            priorDnsMode = priorMode,
+            priorDnsHost = priorHost,
+        )
+        if (rc == 0 && shouldRestoreDns) clearSavedDns()
         (rc == 0) to msg
     }
 
-    fun setAdGuardDns(enable: Boolean) = runAction(requireRoot = false) {
-        val (rc, msg) = HyperOsSuiteEngine.setAdGuardPrivateDns(enable)
-        (rc == 0) to msg
+    fun setAdGuardDns(enable: Boolean) = runAction(NagiTab.ADS, requireRoot = false) {
+        val msa = _state.value.msa
+        if (enable) {
+            if (!isAdGuardActive(msa.privateDnsMode, msa.privateDnsHost) && !prefs.contains(KEY_SAVED_DNS_MODE)) {
+                prefs.edit()
+                    .putString(KEY_SAVED_DNS_MODE, msa.privateDnsMode)
+                    .putString(KEY_SAVED_DNS_HOST, msa.privateDnsHost)
+                    .apply()
+            }
+            val (rc, msg) = HyperOsSuiteEngine.setAdGuardPrivateDns(enable = true)
+            (rc == 0) to msg
+        } else {
+            val priorMode = prefs.getString(KEY_SAVED_DNS_MODE, "").orEmpty()
+            val priorHost = prefs.getString(KEY_SAVED_DNS_HOST, "").orEmpty()
+            val (rc, msg) = HyperOsSuiteEngine.setAdGuardPrivateDns(
+                enable = false,
+                priorDnsMode = priorMode,
+                priorDnsHost = priorHost,
+            )
+            if (rc == 0) clearSavedDns()
+            (rc == 0) to msg
+        }
     }
 
-    private companion object {
-        const val PREFS_NAME = "nagi_prefs"
-        const val KEY_DARK_THEME = "dark_theme"
+    private fun clearSavedDns() {
+        prefs.edit()
+            .remove(KEY_SAVED_DNS_MODE)
+            .remove(KEY_SAVED_DNS_HOST)
+            .apply()
+    }
+
+    companion object {
+        private const val KEY_SETUP_COMPLETED = "setup_completed"
+        private const val KEY_THEME_PREF = "theme_pref"
+        private const val KEY_LEGACY_DARK_THEME = "dark_theme"
+        private const val KEY_SAVED_DNS_MODE = "saved_private_dns_mode"
+        private const val KEY_SAVED_DNS_HOST = "saved_private_dns_host"
+        private const val MAX_LOG_LINES = 60
+
+        fun isAdGuardActive(mode: String, host: String): Boolean =
+            mode.equals("hostname", ignoreCase = true) &&
+                host.equals(HyperOsSuiteEngine.ADGUARD_DNS_HOST, ignoreCase = true)
     }
 }

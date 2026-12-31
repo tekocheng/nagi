@@ -7,8 +7,8 @@ import android.content.pm.PackageManager
 import android.os.DeadObjectException
 import android.os.IBinder
 import com.dev.nagi.BuildConfig
-import com.dev.nagi.shizuku.IShellLineCallback
 import com.dev.nagi.shizuku.INagiShellService
+import com.dev.nagi.shizuku.IShellLineCallback
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,7 +36,7 @@ data class ShizukuExecResult(
 
 object ShizukuBridge {
     private const val SHIZUKU_MANAGER_PKG = "moe.shizuku.privileged.api"
-    private const val PERMISSION_REQUEST_CODE = 0x4E47
+    private const val PERMISSION_REQUEST_CODE = 0x4E41
     private const val STATUS_CACHE_TTL_NS = 1_500_000_000L
 
     private val initialized = AtomicBoolean(false)
@@ -57,14 +57,8 @@ object ShizukuBridge {
     private val _status = MutableStateFlow(ShizukuStatus.NOT_INSTALLED)
     val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
 
-    private fun unlinkDeathRecipientLocked() {
-        val oldBinder = linkedBinder
-        val oldRecipient = linkedDeathRecipient
-        linkedBinder = null
-        linkedDeathRecipient = null
-        if (oldBinder != null && oldRecipient != null) {
-            runCatching { oldBinder.unlinkToDeath(oldRecipient, 0) }
-        }
+    private fun unlinkPair(pair: Pair<IBinder, IBinder.DeathRecipient>?) {
+        if (pair != null) runCatching { pair.first.unlinkToDeath(pair.second, 0) }
     }
 
     private fun invalidateStatusCache() {
@@ -81,33 +75,42 @@ object ShizukuBridge {
         return refreshStatus()
     }
 
-    private fun clearServiceLocked(expected: INagiShellService? = null): Boolean {
+    private fun clearServiceLocked(expected: INagiShellService? = null): Pair<Boolean, Pair<IBinder, IBinder.DeathRecipient>?> {
         val cleared = if (expected != null) {
             serviceRef.compareAndSet(expected, null)
         } else {
             serviceRef.getAndSet(null) != null
         }
+        var oldLink: Pair<IBinder, IBinder.DeathRecipient>? = null
         if (cleared || expected == null) {
-            unlinkDeathRecipientLocked()
+            val b = linkedBinder
+            val r = linkedDeathRecipient
+            linkedBinder = null
+            linkedDeathRecipient = null
+            if (b != null && r != null) oldLink = b to r
             invalidateStatusCache()
             bindGeneration++
             bindingInFlight.set(false)
             bindLatchRef.getAndSet(null)?.countDown()
         }
-        return cleared
+        return cleared to oldLink
     }
 
     private fun invalidateDeadService(expected: INagiShellService) {
-        synchronized(bindLock) { clearServiceLocked(expected = expected) }
+        val oldLink = synchronized(bindLock) { clearServiceLocked(expected = expected).second }
+        unlinkPair(oldLink)
     }
 
     private fun unbindAndInvalidate(expected: INagiShellService? = null, removeService: Boolean = false) {
-        val shouldUnbind = synchronized(bindLock) {
-            if (expected != null) clearServiceLocked(expected = expected) else {
-                clearServiceLocked(expected = null)
-                true
+        val (shouldUnbind, oldLink) = synchronized(bindLock) {
+            if (expected != null) {
+                clearServiceLocked(expected = expected)
+            } else {
+                val res = clearServiceLocked(expected = null)
+                true to res.second
             }
         }
+        unlinkPair(oldLink)
         if (!shouldUnbind) return
         val ctx = appContextRef.get() ?: return
         synchronized(bindOpLock) {
@@ -123,7 +126,8 @@ object ShizukuBridge {
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        synchronized(bindLock) { clearServiceLocked(expected = null) }
+        val oldLink = synchronized(bindLock) { clearServiceLocked(expected = null).second }
+        unlinkPair(oldLink)
         refreshStatus()
         onStateChangedCallback.get()?.invoke()
     }
@@ -139,7 +143,8 @@ object ShizukuBridge {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            val iface = if (service != null && runCatching { service.pingBinder() }.getOrDefault(false)) {
+            val alive = service != null && runCatching { service.pingBinder() }.getOrDefault(false)
+            val iface = if (alive) {
                 runCatching { INagiShellService.Stub.asInterface(service) }.getOrNull()
             } else {
                 null
@@ -150,14 +155,14 @@ object ShizukuBridge {
             if (service != null && boundIface != null) {
                 val recipient = IBinder.DeathRecipient {
                     diedEarly.set(true)
-                    val wasCurrent = synchronized(bindLock) {
+                    val (wasCurrent, oldLink) = synchronized(bindLock) {
                         if (linkedBinder === service || serviceRef.get()?.asBinder() === service) {
-                            clearServiceLocked(expected = null)
-                            true
+                            true to clearServiceLocked(expected = null).second
                         } else {
-                            false
+                            false to null
                         }
                     }
+                    unlinkPair(oldLink)
                     if (wasCurrent) {
                         refreshStatus()
                         onStateChangedCallback.get()?.invoke()
@@ -169,16 +174,21 @@ object ShizukuBridge {
                     boundIface = null
                 }
             }
+            var oldLinkToUnlink: Pair<IBinder, IBinder.DeathRecipient>? = null
+            var rejectedLink: Pair<IBinder, IBinder.DeathRecipient>? = null
+            val stillAlive = boundIface == null || (service != null && runCatching { service.pingBinder() }.getOrDefault(false))
             synchronized(bindLock) {
-                val staleOrDead = diedEarly.get() ||
-                    !bindingInFlight.get() ||
-                    (boundIface != null && service != null && !runCatching { service.pingBinder() }.getOrDefault(false))
+                val staleOrDead = diedEarly.get() || !bindingInFlight.get() || !stillAlive
                 if (staleOrDead) {
-                    if (service != null && deathRecipient != null) runCatching { service.unlinkToDeath(deathRecipient, 0) }
+                    if (service != null && deathRecipient != null) rejectedLink = service to deathRecipient
                     bindingInFlight.set(false)
                     bindLatchRef.getAndSet(null)?.countDown()
                 } else {
-                    unlinkDeathRecipientLocked()
+                    val b = linkedBinder
+                    val r = linkedDeathRecipient
+                    if (b != null && r != null) oldLinkToUnlink = b to r
+                    linkedBinder = null
+                    linkedDeathRecipient = null
                     bindingInFlight.set(false)
                     serviceRef.set(boundIface)
                     if (boundIface != null && service != null && deathRecipient != null) {
@@ -188,14 +198,19 @@ object ShizukuBridge {
                     bindLatchRef.getAndSet(null)?.countDown()
                 }
             }
+            unlinkPair(rejectedLink)
+            unlinkPair(oldLinkToUnlink)
             invalidateStatusCache()
             refreshStatus()
             onStateChangedCallback.get()?.invoke()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            synchronized(bindLock) { clearServiceLocked(expected = null) }
+            val oldLink = synchronized(bindLock) { clearServiceLocked(expected = null).second }
+            unlinkPair(oldLink)
             invalidateStatusCache()
+            refreshStatus()
+            onStateChangedCallback.get()?.invoke()
         }
     }
 
@@ -252,6 +267,7 @@ object ShizukuBridge {
         val current = refreshStatus()
         if (current.isReady) {
             bindServiceAsync()
+            onStateChangedCallback.get()?.invoke()
             return true
         }
         if (current != ShizukuStatus.UNAUTHORIZED) return false
@@ -272,11 +288,11 @@ object ShizukuBridge {
         if (existing != null && runCatching { existing.asBinder().pingBinder() }.getOrDefault(false)) return null
         val latch: CountDownLatch
         val gen: Long
-        var shouldStartBind = false
+        var oldLink: Pair<IBinder, IBinder.DeathRecipient>? = null
         synchronized(bindLock) {
             val active = serviceRef.get()
-            if (active != null && runCatching { active.asBinder().pingBinder() }.getOrDefault(false)) return null
-            if (active != null) clearServiceLocked(expected = active)
+            if (active != null && active === existing) return null
+            if (active != null) oldLink = clearServiceLocked(expected = active).second
             val inFlightLatch = bindLatchRef.get()
             if (bindingInFlight.get() && inFlightLatch != null) return inFlightLatch to bindGeneration
             latch = CountDownLatch(1)
@@ -284,26 +300,24 @@ object ShizukuBridge {
             gen = bindGeneration
             bindLatchRef.set(latch)
             bindingInFlight.set(true)
-            shouldStartBind = true
         }
-        if (shouldStartBind) {
-            val ok = synchronized(bindOpLock) {
-                val stillCurrent = synchronized(bindLock) { bindGeneration == gen && bindingInFlight.get() }
-                if (!stillCurrent) false else runCatching {
-                    Shizuku.bindUserService(buildUserServiceArgs(ctx), serviceConnection)
-                    true
-                }.getOrDefault(false)
-            }
-            if (!ok) {
-                synchronized(bindLock) {
-                    if (bindGeneration == gen) {
-                        bindingInFlight.set(false)
-                        bindLatchRef.compareAndSet(latch, null)
-                    }
+        unlinkPair(oldLink)
+        val ok = synchronized(bindOpLock) {
+            val stillCurrent = synchronized(bindLock) { bindGeneration == gen && bindingInFlight.get() }
+            if (!stillCurrent) false else runCatching {
+                Shizuku.bindUserService(buildUserServiceArgs(ctx), serviceConnection)
+                true
+            }.getOrDefault(false)
+        }
+        if (!ok) {
+            synchronized(bindLock) {
+                if (bindGeneration == gen) {
+                    bindingInFlight.set(false)
+                    bindLatchRef.compareAndSet(latch, null)
                 }
-                latch.countDown()
-                return null
             }
+            latch.countDown()
+            return null
         }
         return latch to gen
     }
@@ -366,21 +380,19 @@ object ShizukuBridge {
         }
     }
 
-    fun execShellCapture(script: String, timeoutMs: Long = 12_000L): List<String> {
-        val res = execShell(script, timeoutMs, retryOnDeadBinder = true)
-        return if (res.exitCode == 124) emptyList() else res.lines
-    }
-
     fun execShellStreaming(
         script: String,
         onLine: (String) -> Unit,
         timeoutSeconds: Long = 180L,
         streamId: Int = 0,
+        isCancelled: () -> Boolean = { false },
     ): Int {
+        if (isCancelled()) return 130
         val svc = ensureService() ?: run {
             onLine("! Shizuku service unavailable.")
             return 1
         }
+        if (isCancelled()) return 130
         val timeoutMs = timeoutSeconds.coerceIn(1L, 1_800L) * 1_000L
         val cb = object : IShellLineCallback.Stub() {
             override fun onLine(line: String?) {
@@ -411,8 +423,9 @@ object ShizukuBridge {
         if (raw.isNullOrEmpty()) return ShizukuExecResult(1, emptyList())
         val nl = raw.indexOf('\n')
         val header = if (nl >= 0) raw.substring(0, nl) else raw
-        val body = if (nl >= 0 && nl + 1 < raw.length) raw.substring(nl + 1) else ""
+        if (!header.startsWith("RC:")) return ShizukuExecResult(1, listOf(raw))
         val rc = header.removePrefix("RC:").trim().toIntOrNull() ?: 1
+        val body = if (nl >= 0 && nl + 1 < raw.length) raw.substring(nl + 1) else ""
         return ShizukuExecResult(rc, if (body.isEmpty()) emptyList() else body.split('\n'))
     }
 

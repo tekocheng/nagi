@@ -37,7 +37,7 @@ object HyperOsSuiteEngine {
     const val ANALYTICS_PKG = "com.miui.analytics"
     const val ADGUARD_DNS_HOST = "dns.adguard-dns.com"
     const val COOLDOWN_STOCK_BACKUP_FILE = "/data/adb/nagi/hyperos_cooldown_stock.env"
-    private const val PREFS_NAME = "nagi_prefs"
+    const val PREFS_NAME = "nagi_prefs"
     const val KEY_COOLDOWN_KERNEL_BOOT = "hyperos_cooldown_kernel_boot"
     const val KEY_COOLDOWN_TELEMETRY_BOOT = "hyperos_cooldown_telemetry_boot"
     // Excluded from default freeze because HyperOS SecurityCenter depends on it for APK verification.
@@ -81,7 +81,6 @@ object HyperOsSuiteEngine {
     const val SECURITY_CENTER_PKG = "com.miui.securitycenter"
     const val SECURITY_CENTER_BEAUTY_COMPONENT = "$SECURITY_CENTER_PKG/com.miui.gamebooster.beauty.BeautyService"
     const val SECURITY_CENTER_WILD_TILE_COMPONENT = "$SECURITY_CENTER_PKG/com.miui.powercenter.powersaver.PerformanceWildModeTileService"
-    const val SECURITY_CENTER_AUTOSTART_ACTIVITY = "$SECURITY_CENTER_PKG/com.miui.permcenter.autostart.AutoStartManagementActivity"
 
     val SECURITY_CENTER_TELEMETRY_COMPONENTS = listOf(
         "$SECURITY_CENTER_PKG/io.appmetrica.analytics.internal.AppMetricaService",
@@ -114,21 +113,6 @@ object HyperOsSuiteEngine {
         "$SYSTEM_DAEMON_PKG/com.miui.daemon.mqsas.jobs.HeartBeatUploadService",
         "$SYSTEM_DAEMON_PKG/com.miui.daemon.mqsas.jobs.BackgroundWorkService",
     )
-
-    val PROTECTED_CORE_COMPONENTS = setOf(
-        "$POWERKEEPER_PKG/com.miui.powerkeeper.PowerKeeperBackgroundService",
-        "$POWERKEEPER_PKG/com.miui.powerkeeper.statemachine.PowerStateMachineService",
-        "$POWERKEEPER_PKG/com.miui.powerkeeper.thermal.ThermalService",
-        "$POWERKEEPER_PKG/com.miui.powerkeeper.unionpower.UnionPowerService",
-        "$POWERKEEPER_PKG/com.miui.powerkeeper.WakelockManagerService",
-        "$POWERKEEPER_PKG/com.miui.powerkeeper.provider.PowerKeeperConfigureProvider",
-        "$SYSTEM_DAEMON_PKG/com.miui.daemon.performance.MiuiPerfService",
-        "$SYSTEM_DAEMON_PKG/com.miui.daemon.performance.SysoptService",
-        "$SYSTEM_DAEMON_PKG/com.miui.daemon.performance.system.am.MemCompactService",
-        "$SYSTEM_DAEMON_PKG/com.miui.daemon.performance.system.am.SysoptjobService",
-        "$SYSTEM_DAEMON_PKG/com.miui.daemon.performance.provider.PerfTurboProvider",
-        "$SYSTEM_DAEMON_PKG/com.miui.daemon.performance.server.ExecutorService",
-    ) + DAEMON_STARTUP_JOB_COMPONENTS
 
     val POWERKEEPER_TELEMETRY_COMPONENTS = listOf(
         "$POWERKEEPER_PKG/com.miui.powerkeeper.logsystem.LogSystemService",
@@ -198,19 +182,6 @@ object HyperOsSuiteEngine {
         "$MSA_GLOBAL_PKG/com.xiaomi.ad.server.lockscreen.LockScreenAdProvider",
     )
 
-    val MSA_AD_DOMAINS = listOf(
-        "api.ad.intl.xiaomi.com",
-        "api.ad.xiaomi.com",
-        "sdkconfig.ad.intl.xiaomi.com",
-        "sdkconfig.ad.xiaomi.com",
-        "gtglobal.intl.miui.com",
-        "privacy.api.intl.miui.com",
-        "tracking.intl.miui.com",
-        "data.mistat.intl.xiaomi.com",
-        "data.mistat.xiaomi.com",
-        "ad.xiaomi.com",
-    )
-
     private val SAFE_DNS_HOST_RE = Regex(
         """^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$""",
     )
@@ -255,11 +226,10 @@ object HyperOsSuiteEngine {
             }
         }.getOrNull().orEmpty()
         if (declaredNames.isEmpty()) return candidates
-        val matched = candidates.filter { comp ->
+        return candidates.filter { comp ->
             val cls = comp.substringAfter('/', comp)
             cls in declaredNames || comp in declaredNames
         }
-        return matched.ifEmpty { candidates }
     }
 
     private fun buildScopedPackageDumpShellCmd(pkg: String): String =
@@ -308,36 +278,45 @@ object HyperOsSuiteEngine {
         return user0Lines
     }
 
-    fun parseDisabledComponentNames(dumpsysLines: List<String>, packageName: String): Set<String> {
+    internal fun parseComponentSection(
+        dumpsysLines: List<String>,
+        packageName: String,
+        headerName: String,
+    ): Set<String> {
         val scoped = extractUser0PackageSection(dumpsysLines)
-        val disabled = linkedSetOf<String>()
-        var inDisabled = false
+        val out = linkedSetOf<String>()
+        var inSection = false
         for (raw in scoped) {
             val trimmed = raw.trim()
-            if (trimmed.equals("disabledComponents:", ignoreCase = true)) {
-                inDisabled = true
+            if (trimmed.equals(headerName, ignoreCase = true)) {
+                inSection = true
                 continue
             }
-            if (inDisabled) {
+            if (inSection) {
                 if (trimmed.isEmpty() ||
                     trimmed.endsWith(":") ||
                     trimmed.startsWith("enabledComponents", ignoreCase = true) ||
+                    trimmed.startsWith("disabledComponents", ignoreCase = true) ||
                     trimmed.startsWith("runtime permissions", ignoreCase = true) ||
+                    trimmed.startsWith("install permissions", ignoreCase = true) ||
                     trimmed.startsWith("User ", ignoreCase = true)
                 ) {
-                    inDisabled = false
+                    inSection = false
                     continue
                 }
                 val token = trimmed.substringBefore(' ').trim()
                 if (token.isNotBlank()) {
                     val full = if (token.contains('/')) token else "$packageName/$token"
-                    disabled += full
-                    disabled += token
+                    out += full
+                    out += token
                 }
             }
         }
-        return disabled
+        return out
     }
+
+    fun parseDisabledComponentNames(dumpsysLines: List<String>, packageName: String): Set<String> =
+        parseComponentSection(dumpsysLines, packageName, "disabledComponents:")
 
     fun countMatchedDisabledComponents(
         disabledSet: Set<String>,
@@ -414,13 +393,18 @@ object HyperOsSuiteEngine {
         successMsg: String,
         failMsg: String,
         pmFailMsg: String = failMsg,
+        requireAnyOk: Boolean = false,
     ) {
         val qSuccess = ShellRunner.shellQuote(successMsg)
         val qFail = ShellRunner.shellQuote(failMsg)
         val qPmFail = ShellRunner.shellQuote(pmFailMsg)
         appendLine("if [ \"\$PM_DIS_FAIL\" -gt 0 ] && [ \"\$PM_DIS_OK\" -eq 0 ]; then echo $qPmFail; exit 1; fi")
         appendLine("if [ \"\$PM_FAIL\" -gt 0 ] && [ \"\$PM_OK\" -eq 0 ]; then echo $qPmFail; exit 1; fi")
-        appendLine("if [ \"\$OK\" -eq 0 ] && [ \"\$FAIL\" -gt 0 ]; then echo $qFail; exit 1; fi")
+        if (requireAnyOk) {
+            appendLine("if [ \"\$OK\" -eq 0 ]; then echo $qFail; exit 1; fi")
+        } else {
+            appendLine("if [ \"\$OK\" -eq 0 ] && [ \"\$FAIL\" -gt 0 ]; then echo $qFail; exit 1; fi")
+        }
         appendLine("SUFFIX=\"\"; if [ \"\$FAIL\" -gt 0 ]; then SUFFIX=\" (partial: \${OK} ok, \${FAIL} skipped)\"; fi")
         appendLine("echo $qSuccess\"\$SUFFIX\"")
     }
@@ -556,7 +540,6 @@ object HyperOsSuiteEngine {
         sb.appendLine("OK=0; FAIL=0; PM_OK=0; PM_FAIL=0; PM_DIS_OK=0; PM_DIS_FAIL=0")
         sb.appendTrackedCmd("settings put secure personalized_ad_enabled 0")
         sb.appendTrackedCmd("settings put global personalized_ad_enabled 0")
-        sb.appendTrackedCmd("settings put secure upload_log_pref 0")
         sb.appendLine("content call --uri content://com.miui.systemAdSolution.localad --method deleteLocalAdInfos >/dev/null 2>&1 || true")
         safePkgs.forEach { pkg ->
             val qPkg = ShellRunner.shellQuote(pkg)
@@ -618,7 +601,6 @@ object HyperOsSuiteEngine {
         }
         sb.appendTrackedCmd("settings put secure personalized_ad_enabled 1")
         sb.appendTrackedCmd("settings put global personalized_ad_enabled 1")
-        sb.appendTrackedCmd("settings put secure upload_log_pref 1")
         if (restorePrivateDns) {
             buildPrivateDnsRestoreCommands(priorDnsMode, priorDnsHost).forEach { cmd ->
                 sb.appendTrackedCmd(cmd)
@@ -671,15 +653,27 @@ object HyperOsSuiteEngine {
         }
         val dumpCmd = buildScopedPackageDumpShellCmd(POWERKEEPER_PKG)
         val script = """
-            echo "KL_PATH=$(pm path $POWERKEEPER_PKG 2>/dev/null | head -n1)"
-            echo "KL_LOGPROP=$(getprop persist.sys.power.log 2>/dev/null)"
-            echo "KL_TRACEPROP=$(getprop persist.sys.traceextension.thermal 2>/dev/null)"
-            echo "KL_DUMP_BEGIN"
+            echo "NAGI_PATH=$(pm path $POWERKEEPER_PKG 2>/dev/null | head -n1)"
+            echo "NAGI_LOGPROP=$(getprop persist.sys.power.log 2>/dev/null)"
+            echo "NAGI_TRACEPROP=$(getprop persist.sys.traceextension.thermal 2>/dev/null)"
+            echo "NAGI_DUMP_BEGIN"
             $dumpCmd
-            echo "KL_DUMP_END"
+            echo "NAGI_DUMP_END"
         """.trimIndent()
-        val lines = ShellRunner.runRootCapture(script, timeoutSeconds = 8L)
-        val hasPath = lines.any { it.startsWith("KL_PATH=") && it.substringAfter('=').isNotBlank() }
+        val (rc, lines) = ShellRunner.runRootCaptureChecked(script, timeoutSeconds = 8L)
+        if (rc != 0 || lines.none { it.startsWith("NAGI_PATH=") }) {
+            return@withContext HyperOsPowerKeeperStatus(
+                installed = installedPm,
+                versionName = verName,
+                telemetryTotalCount = telComponents.size,
+                killerTotalCount = killerComponents.size,
+                mode = if (installedPm) HyperOsPowerKeeperMode.STOCK else HyperOsPowerKeeperMode.NOT_INSTALLED,
+                lastError = "PowerKeeper probe failed (exit $rc). Check root access and refresh.",
+                loaded = true,
+                rootProbed = true,
+            )
+        }
+        val hasPath = lines.any { it.startsWith("NAGI_PATH=") && it.substringAfter('=').isNotBlank() }
         val installed = installedPm || hasPath
         if (!installed) {
             return@withContext HyperOsPowerKeeperStatus(
@@ -691,10 +685,10 @@ object HyperOsSuiteEngine {
                 rootProbed = true,
             )
         }
-        val logProp = lines.firstOrNull { it.startsWith("KL_LOGPROP=") }?.substringAfter('=').orEmpty().trim()
-        val traceProp = lines.firstOrNull { it.startsWith("KL_TRACEPROP=") }?.substringAfter('=').orEmpty().trim()
-        val dumpStart = lines.indexOf("KL_DUMP_BEGIN")
-        val dumpEnd = lines.indexOf("KL_DUMP_END")
+        val logProp = lines.firstOrNull { it.startsWith("NAGI_LOGPROP=") }?.substringAfter('=').orEmpty().trim()
+        val traceProp = lines.firstOrNull { it.startsWith("NAGI_TRACEPROP=") }?.substringAfter('=').orEmpty().trim()
+        val dumpStart = lines.indexOf("NAGI_DUMP_BEGIN")
+        val dumpEnd = lines.indexOf("NAGI_DUMP_END")
         val dumpSlice = if (dumpStart >= 0 && dumpEnd > dumpStart) lines.subList(dumpStart + 1, dumpEnd) else lines
         val disabledSet = parseDisabledComponentNames(dumpSlice, POWERKEEPER_PKG)
         val telDisabled = countMatchedDisabledComponents(disabledSet, telComponents)
@@ -748,7 +742,7 @@ object HyperOsSuiteEngine {
         if [ "${'$'}CLEARED" -eq 1 ]; then
             echo "Cleared PowerKeeper DFPS / high-refresh cache (user battery rules preserved)."
         else
-            echo "PowerKeeper DFPS cache was already empty (restarted cleanly)."
+            echo "PowerKeeper DFPS cache was already empty (PowerKeeper stopped)."
         fi
     """.trimIndent()
 
@@ -783,23 +777,31 @@ object HyperOsSuiteEngine {
         }
         val dumpCmd = buildScopedPackageDumpShellCmd(SYSTEM_DAEMON_PKG)
         val script = """
-            echo "KL_PATH=$(pm path $SYSTEM_DAEMON_PKG 2>/dev/null | head -n1)"
-            echo "KL_UPLOAD=$(settings get secure upload_log_pref 2>/dev/null)"
-            MQS_KB=0
+            echo "NAGI_PATH=$(pm path $SYSTEM_DAEMON_PKG 2>/dev/null | head -n1)"
+            echo "NAGI_UPLOAD=$(settings get secure upload_log_pref 2>/dev/null)"
             for d in /data/mqsas /data/miuilog/stability /data/miuilog/hyperlogmanager; do
                 if [ -d "${'$'}d" ]; then
-                    SZ=$(du -sk "${'$'}d" 2>/dev/null | awk '{print ${'$'}1}')
-                    case "${'$'}SZ" in ''|*[!0-9]*) SZ=0 ;; esac
-                    MQS_KB=${'$'}((MQS_KB + SZ))
+                    set -- $(du -sk "${'$'}d" 2>/dev/null || true)
+                    case "${'$'}{1:-}" in ''|*[!0-9]*) ;; *) echo "NAGI_MQS_DIR_KB=${'$'}1" ;; esac
                 fi
             done
-            echo "KL_MQS_KB=${'$'}MQS_KB"
-            echo "KL_DUMP_BEGIN"
+            echo "NAGI_DUMP_BEGIN"
             $dumpCmd
-            echo "KL_DUMP_END"
+            echo "NAGI_DUMP_END"
         """.trimIndent()
-        val lines = ShellRunner.runRootCapture(script, timeoutSeconds = 8L)
-        val hasPath = lines.any { it.startsWith("KL_PATH=") && it.substringAfter('=').isNotBlank() }
+        val (rc, lines) = ShellRunner.runRootCaptureChecked(script, timeoutSeconds = 8L)
+        if (rc != 0 || lines.none { it.startsWith("NAGI_PATH=") }) {
+            return@withContext HyperOsDaemonStatus(
+                installed = installedPm,
+                versionName = verName,
+                telemetryTotalCount = daemonComponents.size,
+                mode = if (installedPm) HyperOsDaemonMode.STOCK else HyperOsDaemonMode.NOT_INSTALLED,
+                lastError = "System Daemon probe failed (exit $rc). Check root access and refresh.",
+                loaded = true,
+                rootProbed = true,
+            )
+        }
+        val hasPath = lines.any { it.startsWith("NAGI_PATH=") && it.substringAfter('=').isNotBlank() }
         val installed = installedPm || hasPath
         if (!installed) {
             return@withContext HyperOsDaemonStatus(
@@ -810,10 +812,16 @@ object HyperOsSuiteEngine {
                 rootProbed = true,
             )
         }
-        val uploadVal = lines.firstOrNull { it.startsWith("KL_UPLOAD=") }?.substringAfter('=').orEmpty().trim()
-        val mqsKb = lines.firstOrNull { it.startsWith("KL_MQS_KB=") }?.substringAfter('=').orEmpty().trim().toLongOrNull() ?: 0L
-        val dumpStart = lines.indexOf("KL_DUMP_BEGIN")
-        val dumpEnd = lines.indexOf("KL_DUMP_END")
+        val uploadVal = lines.firstOrNull { it.startsWith("NAGI_UPLOAD=") }?.substringAfter('=').orEmpty().trim()
+        var mqsBytes = 0L
+        for (line in lines) {
+            if (!line.startsWith("NAGI_MQS_DIR_KB=")) continue
+            val kb = line.substringAfter('=').trim().toLongOrNull() ?: continue
+            val addBytes = if (kb > Long.MAX_VALUE / 1024L) Long.MAX_VALUE else kb.coerceAtLeast(0L) * 1024L
+            mqsBytes = if (mqsBytes > Long.MAX_VALUE - addBytes) Long.MAX_VALUE else mqsBytes + addBytes
+        }
+        val dumpStart = lines.indexOf("NAGI_DUMP_BEGIN")
+        val dumpEnd = lines.indexOf("NAGI_DUMP_END")
         val dumpSlice = if (dumpStart >= 0 && dumpEnd > dumpStart) lines.subList(dumpStart + 1, dumpEnd) else lines
         val disabledSet = parseDisabledComponentNames(dumpSlice, SYSTEM_DAEMON_PKG)
         val telDisabled = countMatchedDisabledComponents(disabledSet, daemonComponents)
@@ -823,7 +831,7 @@ object HyperOsSuiteEngine {
             telemetryDisabledCount = telDisabled,
             telemetryTotalCount = daemonComponents.size,
             uploadLogDisabled = uploadVal == "0",
-            mqsDumpSizeBytes = (mqsKb * 1024L).coerceAtLeast(0L),
+            mqsDumpSizeBytes = mqsBytes,
             mode = classifyDaemonMode(true, telDisabled, daemonComponents.size),
             loaded = true,
             rootProbed = true,
@@ -931,32 +939,42 @@ object HyperOsSuiteEngine {
         }
 
         val sb = StringBuilder()
-        sb.appendLine("echo \"KL_PERS_SEC=$(settings get secure personalized_ad_enabled 2>/dev/null)\"")
-        sb.appendLine("echo \"KL_PERS_GLB=$(settings get global personalized_ad_enabled 2>/dev/null)\"")
-        sb.appendLine("echo \"KL_UPLOAD=$(settings get secure upload_log_pref 2>/dev/null)\"")
-        sb.appendLine("echo \"KL_DNS_MODE=$(settings get global private_dns_mode 2>/dev/null)\"")
-        sb.appendLine("echo \"KL_DNS_HOST=$(settings get global private_dns_specifier 2>/dev/null)\"")
+        sb.appendLine("echo \"NAGI_PERS_SEC=$(settings get secure personalized_ad_enabled 2>/dev/null)\"")
+        sb.appendLine("echo \"NAGI_PERS_GLB=$(settings get global personalized_ad_enabled 2>/dev/null)\"")
+        sb.appendLine("echo \"NAGI_UPLOAD=$(settings get secure upload_log_pref 2>/dev/null)\"")
+        sb.appendLine("echo \"NAGI_DNS_MODE=$(settings get global private_dns_mode 2>/dev/null)\"")
+        sb.appendLine("echo \"NAGI_DNS_HOST=$(settings get global private_dns_specifier 2>/dev/null)\"")
         AD_PACKAGE_SPECS.forEach { (pkg, _, _) ->
-            sb.appendLine("echo \"KL_PKG_START=$pkg\"")
-            sb.appendLine("echo \"KL_PKG_PATH=$(pm path ${ShellRunner.shellQuote(pkg)} 2>/dev/null | head -n1)\"")
+            sb.appendLine("echo \"NAGI_PKG_START=$pkg\"")
+            sb.appendLine("echo \"NAGI_PKG_PATH=$(pm path ${ShellRunner.shellQuote(pkg)} 2>/dev/null | head -n1)\"")
             sb.appendLine(buildScopedPackageDumpShellCmd(pkg))
-            sb.appendLine("echo \"KL_PKG_END=$pkg\"")
+            sb.appendLine("echo \"NAGI_PKG_END=$pkg\"")
         }
-        val lines = ShellRunner.runShellCapture(sb.toString(), timeoutSeconds = 10L)
-        val persSec = lines.firstOrNull { it.startsWith("KL_PERS_SEC=") }?.substringAfter('=').orEmpty().trim()
-        val persGlb = lines.firstOrNull { it.startsWith("KL_PERS_GLB=") }?.substringAfter('=').orEmpty().trim()
-        val uploadVal = lines.firstOrNull { it.startsWith("KL_UPLOAD=") }?.substringAfter('=').orEmpty().trim()
-        val dnsMode = lines.firstOrNull { it.startsWith("KL_DNS_MODE=") }?.substringAfter('=').orEmpty().trim().takeIf { it != "null" }.orEmpty()
-        val dnsHost = lines.firstOrNull { it.startsWith("KL_DNS_HOST=") }?.substringAfter('=').orEmpty().trim().takeIf { it != "null" }.orEmpty()
+        val (rc, lines) = ShellRunner.runShellCaptureChecked(sb.toString(), timeoutSeconds = 10L)
+        if (rc != 0 || lines.none { it.startsWith("NAGI_DNS_MODE=") }) {
+            return@withContext XiaomiMsaAdBlockStatus(
+                packages = initialPkgs,
+                msaComponentsTotal = msaComponents.size,
+                loaded = true,
+                shellProbed = true,
+                rootProbed = hasRoot,
+                lastError = "Ad package probe failed (exit $rc). Check Root/Shizuku and refresh.",
+            )
+        }
+        val persSec = lines.firstOrNull { it.startsWith("NAGI_PERS_SEC=") }?.substringAfter('=').orEmpty().trim()
+        val persGlb = lines.firstOrNull { it.startsWith("NAGI_PERS_GLB=") }?.substringAfter('=').orEmpty().trim()
+        val uploadVal = lines.firstOrNull { it.startsWith("NAGI_UPLOAD=") }?.substringAfter('=').orEmpty().trim()
+        val dnsMode = lines.firstOrNull { it.startsWith("NAGI_DNS_MODE=") }?.substringAfter('=').orEmpty().trim().takeIf { it != "null" }.orEmpty()
+        val dnsHost = lines.firstOrNull { it.startsWith("NAGI_DNS_HOST=") }?.substringAfter('=').orEmpty().trim().takeIf { it != "null" }.orEmpty()
 
         val updatedPkgs = mutableListOf<XiaomiAdPackageState>()
         var msaCompDisabled = 0
         for (base in initialPkgs) {
-            val startIdx = lines.indexOf("KL_PKG_START=${base.packageName}")
-            val endIdx = lines.indexOf("KL_PKG_END=${base.packageName}")
+            val startIdx = lines.indexOf("NAGI_PKG_START=${base.packageName}")
+            val endIdx = lines.indexOf("NAGI_PKG_END=${base.packageName}")
             if (startIdx >= 0 && endIdx > startIdx) {
                 val slice = lines.subList(startIdx + 1, endIdx)
-                val hasPath = slice.any { it.startsWith("KL_PKG_PATH=") && it.substringAfter('=').isNotBlank() }
+                val hasPath = slice.any { it.startsWith("NAGI_PKG_PATH=") && it.substringAfter('=').isNotBlank() }
                 val installed = base.installed || hasPath
                 val enabled = if (installed) parsePackageEnabledFromDumpsys(slice, fallback = base.enabled) else false
                 if (base.packageName == MSA_GLOBAL_PKG && installed && hasRoot) {
@@ -1122,15 +1140,13 @@ object HyperOsSuiteEngine {
     internal fun resolveTelemetryBootEnabled(
         hasExplicitKey: Boolean,
         explicitValue: Boolean,
-        kernelBootEnabled: Boolean,
-    ): Boolean = if (hasExplicitKey) explicitValue else kernelBootEnabled
+    ): Boolean = hasExplicitKey && explicitValue
 
     fun isTelemetryCoolDownBootEnabled(context: Context): Boolean {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return resolveTelemetryBootEnabled(
             hasExplicitKey = sp.contains(KEY_COOLDOWN_TELEMETRY_BOOT),
             explicitValue = sp.getBoolean(KEY_COOLDOWN_TELEMETRY_BOOT, false),
-            kernelBootEnabled = sp.getBoolean(KEY_COOLDOWN_KERNEL_BOOT, false),
         )
     }
 
@@ -1139,27 +1155,27 @@ object HyperOsSuiteEngine {
         if (!ShellRunner.SAFE_PKG_RE.matches(clean)) return ""
         val qPkg = ShellRunner.shellQuote(clean)
         return buildString {
-            appendLine("if [ -z \"\$(getprop ro.miui.ui.version.name 2>/dev/null)\" ]; then echo 'KL_AS_SKIP=1'; exit 0; fi")
+            appendLine("if [ -z \"\$(getprop ro.miui.ui.version.name 2>/dev/null)\" ]; then echo 'NAGI_AS_SKIP=1'; exit 0; fi")
             // Skip AOSP/AOSPA ROMs with spoofed ro.miui.ui.version.name when real MIUI userspace is absent.
-            appendLine("if [ ! -f /system/framework/miui-framework.jar ] && [ ! -d /system_ext/app/MiuiDaemon ] && ! pm path com.miui.securitycenter >/dev/null 2>&1; then echo 'KL_AS_SKIP=1'; exit 0; fi")
+            appendLine("if [ ! -f /system/framework/miui-framework.jar ] && [ ! -d /system_ext/app/MiuiDaemon ] && ! pm path com.miui.securitycenter >/dev/null 2>&1; then echo 'NAGI_AS_SKIP=1'; exit 0; fi")
             appendLine("cmd appops set --user 0 $qPkg 10008 allow 2>/dev/null || true")
             appendLine("cmd appops set --user 0 $qPkg 10021 allow 2>/dev/null || true")
             appendLine("cmd appops set --uid $qPkg 10021 allow 2>/dev/null || true")
             appendLine("cmd appops set --user 0 $qPkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true")
             appendLine("cmd appops write-settings >/dev/null 2>&1 || true")
             appendLine("dumpsys deviceidle whitelist +$qPkg >/dev/null 2>&1 || true")
-            appendLine("echo \"KL_AS_OP10008=\$(cmd appops get --user 0 $qPkg 10008 2>/dev/null | head -n1)\"")
-            appendLine("echo \"KL_AS_OP10021=\$(cmd appops get --user 0 $qPkg 10021 2>/dev/null | head -n1)\"")
+            appendLine("echo \"NAGI_AS_OP10008=\$(cmd appops get --user 0 $qPkg 10008 2>/dev/null | head -n1)\"")
+            appendLine("echo \"NAGI_AS_OP10021=\$(cmd appops get --user 0 $qPkg 10021 2>/dev/null | head -n1)\"")
         }.trimEnd()
     }
 
     internal fun parseHyperOsAutoStartResult(lines: List<String>): Pair<Boolean, String> {
-        if (lines.any { it.trim() == "KL_AS_SKIP=1" }) {
+        if (lines.any { it.trim() == "NAGI_AS_SKIP=1" }) {
             return true to "HyperOS not detected; skipped MIUI autostart rules."
         }
         val kv = ShellRunner.parseRootTelemetryBatch(lines)
-        val op10008 = kv["KL_AS_OP10008"].orEmpty().trim()
-        val op10021 = kv["KL_AS_OP10021"].orEmpty().trim()
+        val op10008 = kv["NAGI_AS_OP10008"].orEmpty().trim()
+        val op10021 = kv["NAGI_AS_OP10021"].orEmpty().trim()
         if (op10008.equals("No operations.", ignoreCase = true) && op10021.equals("No operations.", ignoreCase = true)) {
             return true to "MIUI autostart ops not present on this ROM; skipped."
         }
@@ -1176,7 +1192,8 @@ object HyperOsSuiteEngine {
     suspend fun ensureHyperOsAutoStartAllowed(context: Context): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val script = buildHyperOsAutoStartAllowScript(context.packageName)
         if (script.isBlank()) return@withContext false to "Invalid package name."
-        val lines = ShellRunner.runRootCapture(script, timeoutSeconds = 8L)
+        val (rc, lines) = ShellRunner.runRootCaptureChecked(script, timeoutSeconds = 8L)
+        if (rc != 0) return@withContext false to "Autostart check failed (exit $rc)."
         parseHyperOsAutoStartResult(lines)
     }
 
@@ -1234,12 +1251,12 @@ object HyperOsSuiteEngine {
         safePkgs.forEach { pkg ->
             val qPkg = ShellRunner.shellQuote(pkg)
             if (freeze) {
-                sb.appendLine("if _err=\$(pm disable $qPkg 2>&1) || _err=\$(pm disable-user --user 0 $qPkg 2>&1); then OK=\$((OK+1)); PM_OK=\$((PM_OK+1)); PM_DIS_OK=\$((PM_DIS_OK+1)); else FAIL=\$((FAIL+1)); PM_FAIL=\$((PM_FAIL+1)); PM_DIS_FAIL=\$((PM_DIS_FAIL+1)); LAST_ERR=\"\$_err\"; fi")
+                sb.appendLine("if _err=\$(pm disable $qPkg 2>&1) || _err=\$(pm disable-user --user 0 $qPkg 2>&1); then OK=\$((OK+1)); PM_OK=\$((PM_OK+1)); PM_DIS_OK=\$((PM_DIS_OK+1)); else FAIL=\$((FAIL+1)); PM_FAIL=\$((PM_FAIL+1)); PM_DIS_FAIL=\$((PM_DIS_FAIL+1)); LAST_ERR=\$(printf '%s' \"\$_err\" | head -n1 | tr '\\r\\n' '  '); fi")
                 sb.appendTrackedCmd("cmd appops set $qPkg RUN_ANY_IN_BACKGROUND ignore")
                 sb.appendLine("am force-stop $qPkg >/dev/null 2>&1 || true")
             } else {
                 sb.appendLine("pm enable $qPkg >/dev/null 2>&1 || true")
-                sb.appendLine("if _err=\$(pm enable --user 0 $qPkg 2>&1); then OK=\$((OK+1)); PM_OK=\$((PM_OK+1)); else FAIL=\$((FAIL+1)); PM_FAIL=\$((PM_FAIL+1)); LAST_ERR=\"\$_err\"; fi")
+                sb.appendLine("if _err=\$(pm enable --user 0 $qPkg 2>&1); then OK=\$((OK+1)); PM_OK=\$((PM_OK+1)); else FAIL=\$((FAIL+1)); PM_FAIL=\$((PM_FAIL+1)); LAST_ERR=\$(printf '%s' \"\$_err\" | head -n1 | tr '\\r\\n' '  '); fi")
                 sb.appendTrackedCmd("cmd appops set $qPkg RUN_ANY_IN_BACKGROUND allow")
             }
         }
@@ -1249,10 +1266,16 @@ object HyperOsSuiteEngine {
         }
         if (freeze) {
             sb.appendLine("if [ \"\$PM_DIS_FAIL\" -gt 0 ]; then echo \"Frozen \$PM_DIS_OK/${safePkgs.size} package(s): \$LAST_ERR\"; exit 1; fi")
+            if (stopNativeServices) {
+                sb.appendLine("if [ \"\$FAIL\" -gt 0 ] && [ -n \"\$LAST_ERR\" ]; then echo \"Native service error: \$LAST_ERR\"; exit 1; fi")
+            }
             sb.appendLine("if [ \"\$OK\" -eq 0 ] && [ \"\$FAIL\" -gt 0 ]; then echo \"Failed to freeze HyperOS telemetry: \$LAST_ERR\"; exit 1; fi")
             sb.appendLine("echo \"Frozen \$PM_DIS_OK/${safePkgs.size} HyperOS background package(s).\"")
         } else {
             sb.appendLine("if [ \"\$PM_FAIL\" -gt 0 ]; then echo \"Restored \$PM_OK/${safePkgs.size} package(s): \$LAST_ERR\"; exit 1; fi")
+            if (stopNativeServices) {
+                sb.appendLine("if [ \"\$FAIL\" -gt 0 ] && [ -n \"\$LAST_ERR\" ]; then echo \"Native service error: \$LAST_ERR\"; exit 1; fi")
+            }
             sb.appendLine("if [ \"\$OK\" -eq 0 ] && [ \"\$FAIL\" -gt 0 ]; then echo \"Failed to restore HyperOS telemetry: \$LAST_ERR\"; exit 1; fi")
             sb.appendLine("echo \"Restored \$PM_OK/${safePkgs.size} HyperOS background package(s).\"")
         }
@@ -1265,9 +1288,9 @@ object HyperOsSuiteEngine {
         sb.appendLine("OK=0; FAIL=0; PM_OK=0; PM_FAIL=0; PM_DIS_OK=0; PM_DIS_FAIL=0")
         sb.appendLine("BACKUP=$qBackup")
         if (enable) {
+            sb.appendLine("umask 077")
             sb.appendLine("mkdir -p /data/adb/nagi 2>/dev/null || true")
             sb.appendLine("if [ ! -s \"\$BACKUP\" ] && [ ! -L \"\$BACKUP\" ]; then")
-            sb.appendLine("  umask 077")
             sb.appendLine("  _btmp=\"\$BACKUP.tmp\"")
             sb.appendLine("  rm -f \"\$_btmp\" 2>/dev/null || true")
             sb.appendLine("  : > \"\$_btmp\"")
@@ -1290,6 +1313,7 @@ object HyperOsSuiteEngine {
             sb.appendTrackedFooter(
                 successMsg = "Applied ZRAM page-cluster=0 and WALT daily cool-down.",
                 failMsg = "No writable ZRAM/WALT cool-down nodes found.",
+                requireAnyOk = true,
             )
         } else {
             sb.appendLine("SKIP=0")
@@ -1317,7 +1341,8 @@ object HyperOsSuiteEngine {
             sb.appendLine("fi")
             sb.appendTrackedFooter(
                 successMsg = "Restored ZRAM page-cluster and WALT values to stock.",
-                failMsg = "Failed to restore ZRAM/WALT stock values.",
+                failMsg = "Failed to restore ZRAM/WALT stock values (backup kept if present).",
+                requireAnyOk = true,
             )
         }
         return sb.toString().trim()
@@ -1333,12 +1358,12 @@ object HyperOsSuiteEngine {
                 val qPersist = ShellRunner.shellQuote("persist.log.tag.$tag")
                 appendLine("[ \"\$(getprop $qPersist 2>/dev/null)\" = 'S' ] && SILENCED=\$((SILENCED+1))")
             }
-            appendLine("echo \"KL_LOG_SIL=\$SILENCED\"")
-            appendLine("echo \"KL_MISIGHT=\$(getprop init.svc.misight 2>/dev/null)\"")
-            appendLine("echo \"KL_VMISIGHT=\$(getprop init.svc.vendor.mi_misight 2>/dev/null)\"")
-            appendLine("echo \"KL_MISIGHT_PROP=\$(getprop persist.sys.misight.enable 2>/dev/null)\"")
-            appendLine("echo \"KL_PC=\$(cat /proc/sys/vm/page-cluster 2>/dev/null || echo -1)\"")
-            appendLine("if [ -s $qBackup ]; then echo 'KL_BAK=1'; else echo 'KL_BAK=0'; fi")
+            appendLine("echo \"NAGI_LOG_SIL=\$SILENCED\"")
+            appendLine("echo \"NAGI_MISIGHT=\$(getprop init.svc.misight 2>/dev/null)\"")
+            appendLine("echo \"NAGI_VMISIGHT=\$(getprop init.svc.vendor.mi_misight 2>/dev/null)\"")
+            appendLine("echo \"NAGI_MISIGHT_PROP=\$(getprop persist.sys.misight.enable 2>/dev/null)\"")
+            appendLine("echo \"NAGI_PC=\$(cat /proc/sys/vm/page-cluster 2>/dev/null || echo -1)\"")
+            appendLine("if [ -s $qBackup ]; then echo 'NAGI_BAK=1'; else echo 'NAGI_BAK=0'; fi")
             appendLine("WALT_TOTAL=0; WALT_COOL_CNT=0")
             appendLine("for _p in /sys/devices/system/cpu/cpufreq/policy*/walt; do")
             appendLine("  [ -d \"\$_p\" ] || continue")
@@ -1347,14 +1372,14 @@ object HyperOsSuiteEngine {
             appendLine("  _pl=\$(cat \"\$_p/pl\" 2>/dev/null || echo -1)")
             appendLine("  if [ \"\$_up\" -ge 500 ] 2>/dev/null && [ \"\$_pl\" = '0' ]; then WALT_COOL_CNT=\$((WALT_COOL_CNT+1)); fi")
             appendLine("done")
-            appendLine("if [ \"\$WALT_TOTAL\" -gt 0 ]; then echo 'KL_WALT_AVAIL=1'; else echo 'KL_WALT_AVAIL=0'; fi")
-            appendLine("if [ \"\$WALT_TOTAL\" -gt 0 ] && [ \"\$WALT_COOL_CNT\" -eq \"\$WALT_TOTAL\" ]; then echo 'KL_WALT_COOL=1'; else echo 'KL_WALT_COOL=0'; fi")
-            appendLine("echo 'KL_ALL_BEGIN'")
-            appendLine("pm list packages --user 0 2>/dev/null | grep -E ${ShellRunner.shellQuote(pkgRegex)} || true")
-            appendLine("echo 'KL_ALL_END'")
-            appendLine("echo 'KL_DIS_BEGIN'")
-            appendLine("pm list packages -d --user 0 2>/dev/null | grep -E ${ShellRunner.shellQuote(pkgRegex)} || true")
-            appendLine("echo 'KL_DIS_END'")
+            appendLine("if [ \"\$WALT_TOTAL\" -gt 0 ]; then echo 'NAGI_WALT_AVAIL=1'; else echo 'NAGI_WALT_AVAIL=0'; fi")
+            appendLine("if [ \"\$WALT_TOTAL\" -gt 0 ] && [ \"\$WALT_COOL_CNT\" -eq \"\$WALT_TOTAL\" ]; then echo 'NAGI_WALT_COOL=1'; else echo 'NAGI_WALT_COOL=0'; fi")
+            appendLine("echo 'NAGI_ALL_BEGIN'")
+            appendLine("if _pm_all=\$(pm list packages --user 0 2>/dev/null); then printf '%s\\n' \"\$_pm_all\" | grep -E ${ShellRunner.shellQuote(pkgRegex)} || true; echo 'NAGI_ALL_OK=1'; else echo 'NAGI_ALL_OK=0'; fi")
+            appendLine("echo 'NAGI_ALL_END'")
+            appendLine("echo 'NAGI_DIS_BEGIN'")
+            appendLine("if _pm_dis=\$(pm list packages -d --user 0 2>/dev/null); then printf '%s\\n' \"\$_pm_dis\" | grep -E ${ShellRunner.shellQuote(pkgRegex)} || true; echo 'NAGI_DIS_OK=1'; else echo 'NAGI_DIS_OK=0'; fi")
+            appendLine("echo 'NAGI_DIS_END'")
         }.trimEnd()
     }
 
@@ -1363,21 +1388,21 @@ object HyperOsSuiteEngine {
         kernelBootEnabled: Boolean,
         telemetryBootEnabled: Boolean = false,
     ): HyperOsCoolDownStatus {
-        val logSilenced = lines.firstOrNull { it.startsWith("KL_LOG_SIL=") }
+        val logSilenced = lines.firstOrNull { it.startsWith("NAGI_LOG_SIL=") }
             ?.substringAfter('=')?.trim()?.toIntOrNull() ?: 0
-        val misightRunning = lines.firstOrNull { it.startsWith("KL_MISIGHT=") }
+        val misightRunning = lines.firstOrNull { it.startsWith("NAGI_MISIGHT=") }
             ?.substringAfter('=')?.trim().equals("running", ignoreCase = true) ||
-            lines.firstOrNull { it.startsWith("KL_VMISIGHT=") }
+            lines.firstOrNull { it.startsWith("NAGI_VMISIGHT=") }
                 ?.substringAfter('=')?.trim().equals("running", ignoreCase = true)
-        val misightPropDisabled = lines.firstOrNull { it.startsWith("KL_MISIGHT_PROP=") }
+        val misightPropDisabled = lines.firstOrNull { it.startsWith("NAGI_MISIGHT_PROP=") }
             ?.substringAfter('=')?.trim().equals("false", ignoreCase = true)
-        val pageCluster = lines.firstOrNull { it.startsWith("KL_PC=") }
+        val pageCluster = lines.firstOrNull { it.startsWith("NAGI_PC=") }
             ?.substringAfter('=')?.trim()?.toIntOrNull() ?: -1
-        val bakExists = lines.firstOrNull { it.startsWith("KL_BAK=") }
+        val bakExists = lines.firstOrNull { it.startsWith("NAGI_BAK=") }
             ?.substringAfter('=')?.trim() == "1"
-        val waltAvail = lines.firstOrNull { it.startsWith("KL_WALT_AVAIL=") }
+        val waltAvail = lines.firstOrNull { it.startsWith("NAGI_WALT_AVAIL=") }
             ?.substringAfter('=')?.trim() == "1"
-        val waltCool = lines.firstOrNull { it.startsWith("KL_WALT_COOL=") }
+        val waltCool = lines.firstOrNull { it.startsWith("NAGI_WALT_COOL=") }
             ?.substringAfter('=')?.trim() == "1"
 
         fun slicePkgs(startTag: String, endTag: String): Set<String> {
@@ -1385,11 +1410,13 @@ object HyperOsSuiteEngine {
             val e = lines.indexOf(endTag)
             if (s < 0 || e <= s) return emptySet()
             return lines.subList(s + 1, e)
+                .filter { it.trim().startsWith("package:") }
                 .mapNotNull { it.trim().removePrefix("package:").takeIf(String::isNotBlank) }
                 .toSet()
         }
-        val installed = slicePkgs("KL_ALL_BEGIN", "KL_ALL_END")
-        val disabled = slicePkgs("KL_DIS_BEGIN", "KL_DIS_END")
+        val pmOk = lines.any { it.trim() == "NAGI_ALL_OK=1" } && lines.any { it.trim() == "NAGI_DIS_OK=1" }
+        val installed = slicePkgs("NAGI_ALL_BEGIN", "NAGI_ALL_END")
+        val disabled = slicePkgs("NAGI_DIS_BEGIN", "NAGI_DIS_END")
         val telInstalled = HYPEROS_TELEMETRY_BLOAT_PKGS.count { it in installed }
         val telDisabled = HYPEROS_TELEMETRY_BLOAT_PKGS.count { it in installed && it in disabled }
         val icInstalled = HYPEROS_INTERCONNECT_AI_PKGS.count { it in installed }
@@ -1410,6 +1437,7 @@ object HyperOsSuiteEngine {
             waltAvailable = waltAvail,
             stockBackupExists = bakExists,
             kernelBootEnabled = kernelBootEnabled,
+            lastError = if (pmOk) "" else "Package Manager query failed during cool-down probe.",
             loaded = true,
             rootProbed = true,
         )
@@ -1419,8 +1447,6 @@ object HyperOsSuiteEngine {
         context: Context,
         hasRoot: Boolean,
     ): HyperOsCoolDownStatus = withContext(Dispatchers.IO) {
-        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val hasExplicitTelKey = sp.contains(KEY_COOLDOWN_TELEMETRY_BOOT)
         val bootEnabled = isKernelCoolDownBootEnabled(context)
         val telBootEnabled = isTelemetryCoolDownBootEnabled(context)
         if (!hasRoot) {
@@ -1432,37 +1458,36 @@ object HyperOsSuiteEngine {
                 rootProbed = false,
             )
         }
-        val lines = ShellRunner.runRootCapture(
+        val (rc, lines) = ShellRunner.runRootCaptureChecked(
             script = buildProbeHyperOsCoolDownScript(),
             timeoutSeconds = 8L,
         )
-        val parsed = parseHyperOsCoolDownProbe(
+        if (rc != 0 || lines.none { it.startsWith("NAGI_LOG_SIL=") }) {
+            return@withContext HyperOsCoolDownStatus(
+                logcatTotalCount = HYPEROS_NOISY_LOG_TAGS.size,
+                telemetryBootEnabled = telBootEnabled,
+                kernelBootEnabled = bootEnabled,
+                lastError = "Cool-down probe failed (exit $rc). Check root access and refresh.",
+                loaded = true,
+                rootProbed = true,
+            )
+        }
+        parseHyperOsCoolDownProbe(
             lines = lines,
             kernelBootEnabled = bootEnabled,
             telemetryBootEnabled = telBootEnabled,
         )
-        if (!hasExplicitTelKey &&
-            !parsed.telemetryBootEnabled &&
-            parsed.misightPropDisabled &&
-            parsed.telemetryInstalledCount > 0 &&
-            parsed.telemetryDisabledCount >= parsed.telemetryInstalledCount
-        ) {
-            setTelemetryCoolDownBootEnabled(context, true)
-            parsed.copy(telemetryBootEnabled = true)
-        } else {
-            parsed
-        }
     }
 
     private suspend fun queryInstalledManagedPackages(targetList: List<String>): List<String>? {
         val pkgRegex = targetList.joinToString("|") { "^package:" + it.replace(".", "\\.") + "$" }
-        val lines = ShellRunner.runRootCapture(
-            script = "pm list packages --user 0 2>/dev/null | grep -E ${ShellRunner.shellQuote(pkgRegex)} || true; echo 'KL_PM_OK'",
+        val (rc, lines) = ShellRunner.runRootCaptureChecked(
+            script = "if _pm_all=\$(pm list packages --user 0 2>/dev/null); then printf '%s\\n' \"\$_pm_all\" | grep -E ${ShellRunner.shellQuote(pkgRegex)} || true; echo 'NAGI_PM_OK=1'; else exit 1; fi",
             timeoutSeconds = 12L,
         )
-        if (lines.none { it.trim() == "KL_PM_OK" }) return null
+        if (rc != 0 || lines.none { it.trim() == "NAGI_PM_OK=1" }) return null
         val installed = lines
-            .filterNot { it.trim() == "KL_PM_OK" }
+            .filter { it.trim().startsWith("package:") }
             .mapNotNull { it.trim().removePrefix("package:").takeIf(String::isNotBlank) }
             .toSet()
         return targetList.filter { it in installed }
@@ -1502,9 +1527,10 @@ object HyperOsSuiteEngine {
             timeoutSeconds = 15L,
         )
         val ok = rc == 0
+        var autoStartNote = ""
         if (!freeze) {
             setTelemetryCoolDownBootEnabled(context, false)
-        } else if (ok) {
+        } else if (ok && installed.isNotEmpty()) {
             setTelemetryCoolDownBootEnabled(context, true)
             // Re-enable guardprovider if disabled so MIUI APK verification stays intact.
             val legacyGuard = queryInstalledManagedPackages(listOf(LEGACY_GUARD_PROVIDER_PKG)).orEmpty()
@@ -1515,10 +1541,11 @@ object HyperOsSuiteEngine {
                     timeoutSeconds = 8L,
                 )
             }
-            ensureHyperOsAutoStartAllowed(context)
+            val (asOk, asMsg) = ensureHyperOsAutoStartAllowed(context)
+            if (!asOk) autoStartNote = " ($asMsg)"
         }
-        val msg = out.lastOrNull { it.isNotBlank() } ?: if (ok) "Updated HyperOS telemetry daemons." else "Telemetry update failed (rc=$rc)."
-        ok to msg
+        val baseMsg = out.lastOrNull { it.isNotBlank() } ?: if (ok) "Updated HyperOS telemetry daemons." else "Telemetry update failed (rc=$rc)."
+        ok to (baseMsg + autoStartNote)
     }
 
     suspend fun setHyperOsInterconnectFrozen(freeze: Boolean): Pair<Boolean, String> = withContext(Dispatchers.IO) {
@@ -1544,14 +1571,16 @@ object HyperOsSuiteEngine {
             onLine = { out += it },
             timeoutSeconds = 8L,
         )
+        var autoStartNote = ""
         if (!enable) {
             setKernelCoolDownBootEnabled(context, false)
         } else if (rc == 0) {
             setKernelCoolDownBootEnabled(context, true)
-            ensureHyperOsAutoStartAllowed(context)
+            val (asOk, asMsg) = ensureHyperOsAutoStartAllowed(context)
+            if (!asOk) autoStartNote = " ($asMsg)"
         }
-        val msg = out.lastOrNull { it.isNotBlank() } ?: if (rc == 0) "Updated ZRAM/WALT cool-down." else "Kernel cool-down failed (rc=$rc)."
-        (rc == 0) to msg
+        val baseMsg = out.lastOrNull { it.isNotBlank() } ?: if (rc == 0) "Updated ZRAM/WALT cool-down." else "Kernel cool-down failed (rc=$rc)."
+        (rc == 0) to (baseMsg + autoStartNote)
     }
 
     suspend fun applySafeHyperOsCoolDown(context: Context): Pair<Boolean, String> = withContext(Dispatchers.IO) {
@@ -1602,32 +1631,24 @@ object HyperOsSuiteEngine {
         }
     }
 
-    internal fun buildProbeSecurityCenterScript(kuroPkg: String): String {
-        val cleanPkg = kuroPkg.trim().takeIf { ShellRunner.SAFE_PKG_RE.matches(it) } ?: "com.dev.nagi"
-        val qPkg = ShellRunner.shellQuote(cleanPkg)
+    internal fun buildProbeSecurityCenterScript(): String {
         val qSc = ShellRunner.shellQuote(SECURITY_CENTER_PKG)
         val scopedDumpCmd = buildScopedPackageDumpShellCmd(SECURITY_CENTER_PKG)
         return buildString {
-            appendLine("if pm path $qSc >/dev/null 2>&1; then echo 'KL_SC_INST=1'; else echo 'KL_SC_INST=0'; exit 0; fi")
-            appendLine("echo \"KL_SC_VER=\$(dumpsys package $qSc 2>/dev/null | grep -m1 'versionName=' | sed 's/.*versionName=//')\"")
+            appendLine("if pm path $qSc >/dev/null 2>&1; then echo 'NAGI_SC_INST=1'; else echo 'NAGI_SC_INST=0'; exit 0; fi")
             appendLine("_dump=\$($scopedDumpCmd)")
-            appendLine("_u0=\$(printf '%s\\n' \"\$_dump\" | awk '/^[[:space:]]+User 0:/{u=1;next} u && /^[[:space:]]+User [1-9][0-9]*:/{exit} u && /^[^[:space:]]/{exit} u{print}')")
-            appendLine("echo \"KL_SC_AD=\$(settings get global passport_ad_status 2>/dev/null)\"")
-            appendLine("echo \"KL_SC_GPU=\$(settings get global GPUTUNER_SWITCH 2>/dev/null)\"")
-            appendLine("echo \"KL_SC_VIS=\$(settings get global gamebooster_vision_enhance_default_switch 2>/dev/null)\"")
-            appendLine("echo \"KL_SC_OP10008=\$(cmd appops get $qPkg 10008 2>/dev/null | head -n1)\"")
-            appendLine("echo \"KL_SC_OP10021=\$(cmd appops get $qPkg 10021 2>/dev/null | head -n1)\"")
-            appendLine("echo 'KL_SC_DIS_BEGIN'")
-            appendLine("printf '%s\\n' \"\$_u0\" | awk '/disabledComponents:/{f=1;next} f && /^[[:space:]]{0,6}[A-Za-z_]+:/{f=0} f && NF{print}'")
-            appendLine("echo 'KL_SC_DIS_END'")
-            appendLine("echo 'KL_SC_EN_BEGIN'")
-            appendLine("printf '%s\\n' \"\$_u0\" | awk '/enabledComponents:/{f=1;next} f && /^[[:space:]]{0,6}[A-Za-z_]+:/{f=0} f && NF{print}'")
-            appendLine("echo 'KL_SC_EN_END'")
+            appendLine("echo \"NAGI_SC_VER=\$(printf '%s\\n' \"\$_dump\" | grep -m1 'versionName=' | sed 's/.*versionName=//')\"")
+            appendLine("echo \"NAGI_SC_AD=\$(settings get global passport_ad_status 2>/dev/null)\"")
+            appendLine("echo \"NAGI_SC_GPU=\$(settings get global GPUTUNER_SWITCH 2>/dev/null)\"")
+            appendLine("echo \"NAGI_SC_VIS=\$(settings get global gamebooster_vision_enhance_default_switch 2>/dev/null)\"")
+            appendLine("echo 'NAGI_SC_DUMP_BEGIN'")
+            appendLine("printf '%s\\n' \"\$_dump\"")
+            appendLine("echo 'NAGI_SC_DUMP_END'")
         }.trimEnd()
     }
 
     internal fun parseSecurityCenterProbe(lines: List<String>): HyperOsSecurityCenterStatus {
-        val installed = lines.firstOrNull { it.startsWith("KL_SC_INST=") }
+        val installed = lines.firstOrNull { it.startsWith("NAGI_SC_INST=") }
             ?.substringAfter('=')?.trim() == "1"
         if (!installed) {
             return HyperOsSecurityCenterStatus(
@@ -1637,31 +1658,20 @@ object HyperOsSuiteEngine {
                 rootProbed = true,
             )
         }
-        val ver = lines.firstOrNull { it.startsWith("KL_SC_VER=") }
+        val ver = lines.firstOrNull { it.startsWith("NAGI_SC_VER=") }
             ?.substringAfter('=')?.trim().orEmpty()
-        val adVal = lines.firstOrNull { it.startsWith("KL_SC_AD=") }
+        val adVal = lines.firstOrNull { it.startsWith("NAGI_SC_AD=") }
             ?.substringAfter('=')?.trim().orEmpty()
-        val gpuVal = lines.firstOrNull { it.startsWith("KL_SC_GPU=") }
+        val gpuVal = lines.firstOrNull { it.startsWith("NAGI_SC_GPU=") }
             ?.substringAfter('=')?.trim().orEmpty()
-        val visVal = lines.firstOrNull { it.startsWith("KL_SC_VIS=") }
-            ?.substringAfter('=')?.trim().orEmpty()
-        val op10008 = lines.firstOrNull { it.startsWith("KL_SC_OP10008=") }
-            ?.substringAfter('=')?.trim().orEmpty()
-        val op10021 = lines.firstOrNull { it.startsWith("KL_SC_OP10021=") }
+        val visVal = lines.firstOrNull { it.startsWith("NAGI_SC_VIS=") }
             ?.substringAfter('=')?.trim().orEmpty()
 
-        fun sliceSet(startTag: String, endTag: String): Set<String> {
-            val s = lines.indexOf(startTag)
-            val e = lines.indexOf(endTag)
-            if (s < 0 || e <= s) return emptySet()
-            return lines.subList(s + 1, e)
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .toSet()
-        }
-
-        val disabled = sliceSet("KL_SC_DIS_BEGIN", "KL_SC_DIS_END")
-        val enabled = sliceSet("KL_SC_EN_BEGIN", "KL_SC_EN_END")
+        val s = lines.indexOf("NAGI_SC_DUMP_BEGIN")
+        val e = lines.indexOf("NAGI_SC_DUMP_END")
+        val dumpSlice = if (s >= 0 && e > s) lines.subList(s + 1, e) else emptyList()
+        val disabled = parseComponentSection(dumpSlice, SECURITY_CENTER_PKG, "disabledComponents:")
+        val enabled = parseComponentSection(dumpSlice, SECURITY_CENTER_PKG, "enabledComponents:")
 
         fun matchesSet(set: Set<String>, fullComp: String): Boolean {
             val bare = fullComp.substringAfter('/')
@@ -1683,8 +1693,6 @@ object HyperOsSuiteEngine {
             gpuTunerEnabled = gpuVal.equals("true", ignoreCase = true) || gpuVal == "1",
             wildModeTileEnabled = wildEnabled,
             visionEnhanceDefaultEnabled = visVal == "1" || visVal.equals("true", ignoreCase = true),
-            kuroAutoStartAllowed = op10008.contains(": allow", ignoreCase = true),
-            kuroBgStartAllowed = op10021.contains(": allow", ignoreCase = true),
             loaded = true,
             rootProbed = true,
         )
@@ -1703,16 +1711,10 @@ object HyperOsSuiteEngine {
         }
         if (silence) {
             sb.appendTrackedCmd("settings put global passport_ad_status OFF")
-            sb.appendTrackedCmd("settings put global personalized_ad_enabled 0")
-            sb.appendTrackedCmd("settings put secure personalized_ad_enabled 0")
-            sb.appendTrackedCmd("settings put secure upload_log_pref 0")
             sb.appendTrackedCmd("settings put secure upload_debug_log_pref 0")
         } else {
             sb.appendTrackedCmd("settings put global passport_ad_status ON")
-        sb.appendTrackedCmd("settings put global personalized_ad_enabled 1")
-        sb.appendTrackedCmd("settings put secure personalized_ad_enabled 1")
-        sb.appendTrackedCmd("settings put secure upload_log_pref 1")
-        sb.appendTrackedCmd("settings put secure upload_debug_log_pref 1")
+            sb.appendTrackedCmd("settings put secure upload_debug_log_pref 1")
         }
         sb.appendTrackedFooter(
             successMsg = if (silence) {
@@ -1775,9 +1777,6 @@ object HyperOsSuiteEngine {
             sb.appendLine("if pm enable $qComp >/dev/null 2>&1; then OK=\$((OK+1)); PM_OK=\$((PM_OK+1)); else FAIL=\$((FAIL+1)); PM_FAIL=\$((PM_FAIL+1)); fi")
         }
         sb.appendTrackedCmd("settings put global passport_ad_status ON")
-        sb.appendTrackedCmd("settings put global personalized_ad_enabled 1")
-        sb.appendTrackedCmd("settings put secure personalized_ad_enabled 1")
-        sb.appendTrackedCmd("settings put secure upload_log_pref 1")
         sb.appendTrackedCmd("settings put secure upload_debug_log_pref 1")
         val qBeauty = ShellRunner.shellQuote(SECURITY_CENTER_BEAUTY_COMPONENT)
         sb.appendLine("if pm enable $qBeauty >/dev/null 2>&1; then OK=\$((OK+1)); PM_OK=\$((PM_OK+1)); else FAIL=\$((FAIL+1)); PM_FAIL=\$((PM_FAIL+1)); fi")
@@ -1807,10 +1806,21 @@ object HyperOsSuiteEngine {
                 rootProbed = false,
             )
         }
-        val lines = ShellRunner.runRootCapture(
-            script = buildProbeSecurityCenterScript(context.packageName),
+        val (rc, lines) = ShellRunner.runRootCaptureChecked(
+            script = buildProbeSecurityCenterScript(),
             timeoutSeconds = 10L,
         )
+        if (rc != 0 || lines.none { it.startsWith("NAGI_SC_INST=") }) {
+            val (installedPm, verName) = readInstalledPackageVersion(context, SECURITY_CENTER_PKG)
+            return@withContext HyperOsSecurityCenterStatus(
+                installed = installedPm,
+                versionName = verName,
+                telemetryTotalCount = SECURITY_CENTER_TELEMETRY_COMPONENTS.size,
+                lastError = "Security Center probe failed (exit $rc). Check root access and refresh.",
+                loaded = true,
+                rootProbed = true,
+            )
+        }
         parseSecurityCenterProbe(lines)
     }
 

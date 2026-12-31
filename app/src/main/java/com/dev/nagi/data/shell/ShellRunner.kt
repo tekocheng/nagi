@@ -27,6 +27,7 @@ object ShellRunner {
     internal const val MAX_SINGLE_LINE_CHARS = 16_384
     private val WHITESPACE_RE = Regex("\\s+")
     private val secureRandom = SecureRandom()
+    private val rootProbeLock = Any()
 
     @Volatile var cachedDirectRoot: Boolean = false
         private set
@@ -39,7 +40,6 @@ object ShellRunner {
     private val activeShizukuStreams = ConcurrentHashMap<AtomicReference<Process?>, Int>()
     private val shizukuStreamIdGen = AtomicInteger(1)
 
-    
     val SAFE_PKG_RE = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
 
     fun parseRootTelemetryBatch(lines: List<String>): Map<String, String> {
@@ -52,9 +52,6 @@ object ShellRunner {
         }
         return out
     }
-
-    fun runRootCapture(script: String, timeoutSeconds: Long = 12L): List<String> =
-        runRootCaptureChecked(script, timeoutSeconds).second
 
     fun shellQuote(raw: String): String = "'${raw.replace("'", "'\\''")}'"
 
@@ -106,23 +103,28 @@ object ShellRunner {
         proc.exitValue() == 0 && out == "0"
     }.getOrDefault(false)
 
-    fun checkRootAccess(): Boolean {
-        directRootProbed = true
+    fun checkRootAccess(): Boolean = synchronized(rootProbeLock) {
         if (probeSuUidZero(useMountMaster = true)) {
             cachedSuMountMaster = true
             cachedDirectRoot = true
-            return true
+            directRootProbed = true
+            return@synchronized true
         }
         val ok = probeSuUidZero(useMountMaster = false)
         if (ok) cachedSuMountMaster = false
         cachedDirectRoot = ok
-        return ok
+        directRootProbed = true
+        ok
     }
 
-    fun hasRootNow(): Boolean {
-        if (cachedDirectRoot) return true
-        if (ShizukuBridge.isRootUid()) return true
-        return if (!directRootProbed) checkRootAccess() else false
+    fun hasRootNow(forceProbe: Boolean = false): Boolean {
+        if (!forceProbe && cachedDirectRoot) return true
+        if (!forceProbe && ShizukuBridge.isRootUid()) return true
+        return if (forceProbe || !directRootProbed) {
+            checkRootAccess() || ShizukuBridge.isRootUid()
+        } else {
+            false
+        }
     }
 
     fun detectPrivilegeMode(forceRootProbe: Boolean = false): PrivilegeMode {
@@ -143,14 +145,15 @@ object ShellRunner {
         return ProcessBuilder(resolveRootShellCommand(useMm)).redirectErrorStream(true).start()
     }
 
-    fun runShellCapture(script: String, timeoutSeconds: Long = 12L): List<String> {
+    fun runShellCaptureChecked(script: String, timeoutSeconds: Long = 12L): Pair<Int, List<String>> {
         if (cachedDirectRoot || (!directRootProbed && checkRootAccess())) {
-            return runRootCaptureChecked(script, timeoutSeconds).second
+            return runRootCaptureChecked(script, timeoutSeconds)
         }
         if (ShizukuBridge.isReady()) {
-            return ShizukuBridge.execShellCapture(script, timeoutSeconds * 1_000L)
+            val res = ShizukuBridge.execShell(script, timeoutSeconds * 1_000L, retryOnDeadBinder = true)
+            return res.exitCode to res.lines
         }
-        return emptyList()
+        return 2 to listOf("! Neither Root nor Shizuku is available.")
     }
 
     fun runShellStreaming(
@@ -158,12 +161,14 @@ object ShellRunner {
         onLine: (String) -> Unit,
         timeoutSeconds: Long = 180L,
         activeProcessRef: AtomicReference<Process?>? = null,
+        isCancelled: () -> Boolean = { false },
     ): Int {
+        if (isCancelled()) return 130
         if (cachedDirectRoot || (!directRootProbed && checkRootAccess())) {
-            return runRootStreaming(script, onLine, timeoutSeconds, activeProcessRef)
+            return runRootStreaming(script, onLine, timeoutSeconds, activeProcessRef, isCancelled)
         }
         if (ShizukuBridge.isReady()) {
-            return runShizukuStreamingTracked(script, onLine, timeoutSeconds, activeProcessRef)
+            return runShizukuStreamingTracked(script, onLine, timeoutSeconds, activeProcessRef, isCancelled)
         }
         onLine("! Neither Root nor Shizuku is available.")
         return 2
@@ -174,14 +179,16 @@ object ShellRunner {
         onLine: (String) -> Unit,
         timeoutSeconds: Long,
         activeProcessRef: AtomicReference<Process?>?,
+        isCancelled: () -> Boolean,
     ): Int {
+        if (isCancelled()) return 130
         if (activeProcessRef == null) {
-            return ShizukuBridge.execShellStreaming(script, onLine, timeoutSeconds, streamId = 0)
+            return ShizukuBridge.execShellStreaming(script, onLine, timeoutSeconds, streamId = 0, isCancelled = isCancelled)
         }
         val sid = shizukuStreamIdGen.getAndUpdate { cur -> if (cur >= Int.MAX_VALUE - 1) 1 else cur + 1 }
         activeShizukuStreams[activeProcessRef] = sid
         return try {
-            ShizukuBridge.execShellStreaming(script, onLine, timeoutSeconds, streamId = sid)
+            ShizukuBridge.execShellStreaming(script, onLine, timeoutSeconds, streamId = sid, isCancelled = isCancelled)
         } finally {
             activeShizukuStreams.remove(activeProcessRef, sid)
         }
@@ -226,36 +233,24 @@ object ShellRunner {
         }
     }
 
-    fun cancelActiveShell(activeProcessRef: AtomicReference<Process?>? = null) {
-        activeProcessRef?.getAndSet(null)?.let { proc ->
-            runCatching { proc.outputStream.close() }
-            runCatching { proc.inputStream.close() }
-            runCatching { proc.destroyForcibly() }
-        }
-        if (activeProcessRef != null) {
-            val rootPid = activeRootShellPids.remove(activeProcessRef)
-            val startTicks = activeRootShellStartTicks.remove(activeProcessRef)
-            if (rootPid != null && rootPid > 1) killRootShellTreeAsync(rootPid, startTicks)
-            val sid = activeShizukuStreams.remove(activeProcessRef)
-            if (sid != null && ShizukuBridge.isReady()) ShizukuBridge.cancelStream(sid)
-        }
-    }
-
     fun runRootCaptureChecked(script: String, timeoutSeconds: Long = 12L): Pair<Int, List<String>> {
-        if (!cachedDirectRoot && ShizukuBridge.isRootUid()) {
-            val res = ShizukuBridge.execShell(script, timeoutSeconds * 1_000L, retryOnDeadBinder = true)
-            return res.exitCode to res.lines
+        if (!cachedDirectRoot) {
+            return if (ShizukuBridge.isRootUid()) {
+                val res = ShizukuBridge.execShell(script, timeoutSeconds * 1_000L, retryOnDeadBinder = true)
+                res.exitCode to res.lines
+            } else {
+                2 to listOf("! Root access unavailable.")
+            }
         }
-        val lines = ArrayDeque<String>()
+        val lines = ArrayList<String>()
         var totalChars = 0
         val rc = runRootStreaming(
             script = script,
             onLine = { line ->
                 synchronized(lines) {
-                    lines.addLast(line)
-                    totalChars += line.length + 1
-                    while (totalChars > MAX_CAPTURE_CHARS && lines.size > 1) {
-                        totalChars -= (lines.removeFirst().length + 1)
+                    if (totalChars + line.length + 1 <= MAX_CAPTURE_CHARS) {
+                        lines.add(line)
+                        totalChars += line.length + 1
                     }
                 }
             },
@@ -269,16 +264,38 @@ object ShellRunner {
         onLine: (String) -> Unit,
         timeoutSeconds: Long = 180L,
         activeProcessRef: AtomicReference<Process?>? = null,
+        isCancelled: () -> Boolean = { false },
     ): Int {
-        if (!cachedDirectRoot && ShizukuBridge.isRootUid()) {
-            return runShizukuStreamingTracked(script, onLine, timeoutSeconds, activeProcessRef)
+        if (isCancelled()) return 130
+        if (!cachedDirectRoot) {
+            return if (ShizukuBridge.isRootUid()) {
+                runShizukuStreamingTracked(script, onLine, timeoutSeconds, activeProcessRef, isCancelled)
+            } else {
+                onLine("! Root access unavailable.")
+                2
+            }
         }
         return runCatching {
             val proc = startRootShellProcess()
             val cancelled = AtomicBoolean(false)
-            activeProcessRef?.set(proc)
+            val killDispatched = AtomicBoolean(false)
             val capturedRootPid = AtomicInteger(0)
             val capturedStartTicks = AtomicReference<Long?>(null)
+            fun dispatchKillOnce() {
+                val pid = capturedRootPid.get()
+                if (pid > 1 && killDispatched.compareAndSet(false, true)) {
+                    killRootShellTreeAsync(pid, capturedStartTicks.get())
+                }
+            }
+            activeProcessRef?.set(proc)
+            if (isCancelled()) {
+                cancelled.set(true)
+                activeProcessRef?.compareAndSet(proc, null)
+                runCatching { proc.outputStream.close() }
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.destroyForcibly() }
+                return@runCatching 130
+            }
             val pidMarker = "$PID_MARKER_PREFIX${generatePidNonce()}:"
             val doneLatch = CountDownLatch(1)
             val timedOut = AtomicBoolean(false)
@@ -287,8 +304,7 @@ object ShellRunner {
                 if (!finishedInTime) {
                     timedOut.set(true)
                     cancelled.set(true)
-                    val pid = capturedRootPid.get()
-                    if (pid > 1) killRootShellTreeAsync(pid, capturedStartTicks.get())
+                    dispatchKillOnce()
                     runCatching { proc.outputStream.close() }
                     runCatching { proc.inputStream.close() }
                     runCatching { proc.destroyForcibly() }
@@ -313,7 +329,7 @@ object ShellRunner {
                 start()
             }
             try {
-                // Swallow stream-closed IOException on cancel/timeout so the caller receives rc=124.
+                // Swallow stream-closed IOException on cancel/timeout so the caller receives rc=124/130.
                 runCatching {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                         while (true) {
@@ -323,9 +339,9 @@ object ShellRunner {
                                 if (capturedRootPid.compareAndSet(0, parsedPid.first)) {
                                     capturedStartTicks.set(parsedPid.second)
                                     val externallyCancelled = activeProcessRef != null && activeProcessRef.get() !== proc
-                                    if (timedOut.get() || cancelled.get() || externallyCancelled) {
+                                    if (timedOut.get() || cancelled.get() || externallyCancelled || isCancelled()) {
                                         cancelled.set(true)
-                                        killRootShellTreeAsync(parsedPid.first, parsedPid.second)
+                                        dispatchKillOnce()
                                     } else if (activeProcessRef != null) {
                                         activeRootShellPids[activeProcessRef] = parsedPid.first
                                         parsedPid.second?.let { activeRootShellStartTicks[activeProcessRef] = it }
@@ -339,17 +355,19 @@ object ShellRunner {
                 }
                 runCatching { writerThread.join(1500L) }
                 val rc = runCatching { proc.waitFor() }.getOrDefault(1)
-                if (timedOut.get()) {
-                    onLine("! Command timed out after ${timeoutSeconds}s.")
-                    124
-                } else {
-                    rc
+                when {
+                    timedOut.get() -> {
+                        onLine("! Command timed out after ${timeoutSeconds}s.")
+                        124
+                    }
+                    cancelled.get() || isCancelled() -> 130
+                    else -> rc
                 }
             } finally {
                 val externallyCancelled = activeProcessRef != null && activeProcessRef.get() !== proc
-                if (proc.isAlive || timedOut.get() || cancelled.get() || externallyCancelled) {
-                    val pid = capturedRootPid.get()
-                    if (pid > 1) killRootShellTreeAsync(pid, capturedStartTicks.get())
+                if (proc.isAlive || timedOut.get() || cancelled.get() || externallyCancelled || isCancelled()) {
+                    val stillTracked = activeProcessRef == null || activeRootShellPids.containsKey(activeProcessRef)
+                    if (stillTracked) dispatchKillOnce()
                     if (proc.isAlive) runCatching { proc.destroyForcibly() }
                 }
                 if (activeProcessRef != null) {

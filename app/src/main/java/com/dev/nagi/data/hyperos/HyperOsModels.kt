@@ -2,40 +2,41 @@ package com.dev.nagi.data.hyperos
 
 import androidx.compose.runtime.Immutable
 
+enum class ThemePreference(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark"),
+}
+
 enum class JoyosePreset(
     val id: String,
     val label: String,
     val tagline: String,
-    val changesSummary: String,
     val cautionNote: String,
 ) {
     SMOOTH_DAILY(
         id = "smooth_daily",
         label = "Smooth Daily (Relaxed Thermal)",
         tagline = "Relaxes early 38/40 C FPS drops to 44/47 C and disables auto resolution downscale.",
-        changesSummary = "Patches live cloud DB in-place: dynamic_fps -> 10:120,44:90,47:60, dynamic_fps_M -> 10:120,43:90,46.5:60, scale_app_enable=false, version=2099123199. Keeps cloud game lists and migt entries.",
         cautionNote = "Balanced temperature and smoothness. Disable cpuset_enable if running another affinity tool.",
     ),
     GAMING_UNLOCK(
         id = "gaming_unlock",
         label = "Gaming Unlock (No FPS Cap)",
         tagline = "Removes Joyose thermal FPS cap (120Hz lock) and resolution downscaling.",
-        changesSummary = "Patches live cloud DB in-place: sets all detected dynamic_fps curves to 10:120, scale_app_enable=false, version=2099123199 while keeping Game Turbo hooks intact.",
         cautionNote = "Higher sustained heat during long sessions. Pair with an external cooler or bypass charging.",
     ),
     DISABLE_BOOSTER(
         id = "disable_booster",
         label = "Disable Booster",
         tagline = "Silences Joyose CPU, cpuset, and FPS limiters without disabling the Joyose APK.",
-        changesSummary = "Patches live cloud DB in-place: cloud_config enable=0, booster_enable=false, cpuset_enable=false, tuner_enable=false, scale_app_enable=false, version=2099123199.",
-        cautionNote = "Useful alongside external governors or schedulers. Joyose APK stays enabled for Game Turbo UI.",
+        cautionNote = "Joyose APK stays enabled for Game Turbo UI.",
     ),
     WIPE_BOOSTER_ROW(
         id = "wipe_booster_row",
         label = "Wipe booster_config Row",
         tagline = "Removes the booster_config row while keeping other cloud_config rows intact.",
-        changesSummary = "Deletes only the booster_config entry from teg_config.db. Pair with Lock Auto-Sync so Xiaomi cloud does not re-download it automatically.",
-        cautionNote = "Use Restore Stock Backup or Unlock Sync to fetch the Xiaomi cloud config again.",
+        cautionNote = "Use Restore Stock Backup or unlock cloud sync to fetch Xiaomi's config again.",
     ),
 }
 
@@ -90,13 +91,6 @@ data class JoyoseCustomPatch(
 )
 
 @Immutable
-data class JoyoseEngineAdvice(
-    val recommendedPreset: JoyosePreset? = null,
-    val message: String = "",
-    val isConflictWarning: Boolean = false,
-)
-
-@Immutable
 data class JoyoseStatusSnapshot(
     val installed: Boolean = false,
     val versionName: String = "",
@@ -118,8 +112,6 @@ data class JoyoseStatusSnapshot(
 ) {
     val isSyncComponentLocked: Boolean
         get() = cloudReceiverDisabled && jobServiceDisabled
-    val hasAnySyncComponentLocked: Boolean
-        get() = cloudReceiverDisabled || jobServiceDisabled
 }
 
 enum class HyperOsPowerKeeperMode(val label: String) {
@@ -200,6 +192,7 @@ data class HyperOsCoolDownStatus(
     val waltAvailable: Boolean = false,
     val stockBackupExists: Boolean = false,
     val kernelBootEnabled: Boolean = false,
+    val lastError: String = "",
     val loaded: Boolean = false,
     val rootProbed: Boolean = false,
 ) {
@@ -228,8 +221,7 @@ data class HyperOsSecurityCenterStatus(
     val gpuTunerEnabled: Boolean = false,
     val wildModeTileEnabled: Boolean = false,
     val visionEnhanceDefaultEnabled: Boolean = false,
-    val kuroAutoStartAllowed: Boolean = false,
-    val kuroBgStartAllowed: Boolean = false,
+    val lastError: String = "",
     val loaded: Boolean = false,
     val rootProbed: Boolean = false,
 ) {
@@ -261,7 +253,6 @@ data class XiaomiMsaAdBlockStatus(
     val loaded: Boolean = false,
     val shellProbed: Boolean = false,
     val rootProbed: Boolean = false,
-    val privateDnsManagedByKuro: Boolean = false,
     val lastError: String = "",
 ) {
     val installedAdPackagesCount: Int

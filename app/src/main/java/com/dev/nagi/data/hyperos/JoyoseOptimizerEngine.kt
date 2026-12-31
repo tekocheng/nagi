@@ -8,7 +8,6 @@ import com.dev.nagi.data.hyperos.JoyoseBoosterSummary
 import com.dev.nagi.data.hyperos.JoyoseConfigRow
 import com.dev.nagi.data.hyperos.JoyoseCustomPatch
 import com.dev.nagi.data.hyperos.JoyoseDetectedMode
-import com.dev.nagi.data.hyperos.JoyoseEngineAdvice
 import com.dev.nagi.data.hyperos.JoyosePreset
 import com.dev.nagi.data.hyperos.JoyoseStatusSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -79,8 +78,6 @@ object JoyoseOptimizerEngine {
     private val DYNAMIC_FPS_SPEC_RE = Regex("""^\d+(?:\.\d+)?:\d+(?:,\d+(?:\.\d+)?:\d+)*$""")
 
     private val compactJson = NagiJson.Lenient
-
-    private val prettyJson = NagiJson.Pretty
 
     // Pure, Unit-Testable JSON Inspection, Patching, Validation & Advice
 
@@ -205,9 +202,7 @@ object JoyoseOptimizerEngine {
         val trimmed = rawParams?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed == "{}") return true
         val root = runCatching { compactJson.parseToJsonElement(trimmed) }.getOrNull() as? JsonObject ?: return true
-        if (root.isEmpty()) return true
-        val gb = root["game_booster"]
-        return gb !is JsonObject || gb.isEmpty()
+        return root.isEmpty()
     }
 
     private fun readCloudAllDataEntriesFromFile(stagedCloudDb: File): List<ParsedCloudConfigEntry> {
@@ -383,15 +378,10 @@ object JoyoseOptimizerEngine {
         )
     }
 
-    fun presetToPatch(
-        preset: JoyosePreset,
-        asoulActive: Boolean = false,
-    ): JoyoseCustomPatch = when (preset) {
+    fun presetToPatch(preset: JoyosePreset): JoyoseCustomPatch = when (preset) {
         JoyosePreset.SMOOTH_DAILY -> JoyoseCustomPatch(
             rowEnabled = true,
             boosterEnable = true,
-            cpusetEnable = if (asoulActive) false else null,
-            tunerEnable = if (asoulActive) false else null,
             scaleAppEnable = false,
             dynamicFps = SMOOTH_DYNAMIC_FPS,
             dynamicFpsM = SMOOTH_DYNAMIC_FPS_M,
@@ -401,8 +391,6 @@ object JoyoseOptimizerEngine {
         JoyosePreset.GAMING_UNLOCK -> JoyoseCustomPatch(
             rowEnabled = true,
             boosterEnable = true,
-            cpusetEnable = if (asoulActive) false else null,
-            tunerEnable = if (asoulActive) false else null,
             scaleAppEnable = false,
             dynamicFps = UNLOCK_DYNAMIC_FPS,
             dynamicFpsM = UNLOCK_DYNAMIC_FPS,
@@ -434,6 +422,7 @@ object JoyoseOptimizerEngine {
     fun patchBoosterParamsJson(
         rawParams: String,
         patch: JoyoseCustomPatch,
+        targetVersion: Long = VERSION_OVERRIDE,
     ): Result<String> {
         val trimmed = rawParams.trim()
         if (trimmed.isEmpty()) {
@@ -462,7 +451,7 @@ object JoyoseOptimizerEngine {
                 for ((key, value) in el) {
                     val nextVal: JsonElement = when {
                         key == "version" && parentKey == "header" && patch.bumpVersion && value is JsonPrimitive ->
-                            if (value.isString) JsonPrimitive(VERSION_OVERRIDE.toString()) else JsonPrimitive(VERSION_OVERRIDE)
+                            if (value.isString) JsonPrimitive(targetVersion.toString()) else JsonPrimitive(targetVersion)
                         key == "booster_enable" && patch.boosterEnable != null && value is JsonPrimitive ->
                             JsonPrimitive(patch.boosterEnable)
                         key == "cpuset_enable" && patch.cpusetEnable != null && value is JsonPrimitive ->
@@ -471,9 +460,11 @@ object JoyoseOptimizerEngine {
                             JsonPrimitive(patch.tunerEnable)
                         key == "scale_app_enable" && patch.scaleAppEnable != null && value is JsonPrimitive ->
                             JsonPrimitive(patch.scaleAppEnable)
-                        key == "dynamic_fps" && patch.dynamicFps != null && value is JsonPrimitive ->
+                        key == "dynamic_fps" && patch.dynamicFps != null && value is JsonPrimitive &&
+                            DYNAMIC_FPS_SPEC_RE.matches(value.contentOrNull?.trim().orEmpty()) ->
                             JsonPrimitive(patch.dynamicFps.trim())
-                        key == "dynamic_fps_M" && patch.dynamicFpsM != null && value is JsonPrimitive ->
+                        key == "dynamic_fps_M" && patch.dynamicFpsM != null && value is JsonPrimitive &&
+                            DYNAMIC_FPS_SPEC_RE.matches(value.contentOrNull?.trim().orEmpty()) ->
                             JsonPrimitive(patch.dynamicFpsM.trim())
                         patch.patchAllDynamicFpsCurves &&
                             key.contains("dynamic_fps", ignoreCase = true) &&
@@ -498,40 +489,6 @@ object JoyoseOptimizerEngine {
 
         val patchedRoot = transform(root, "")
         return Result.success(compactJson.encodeToString(JsonElement.serializer(), patchedRoot))
-    }
-
-    internal fun resetHeaderVersionOverrideInParamsJson(rawParams: String): String? {
-        val trimmed = rawParams.trim()
-        if (trimmed.isEmpty()) return null
-        val root = runCatching { compactJson.parseToJsonElement(trimmed) }.getOrNull() ?: return null
-        if (root !is JsonObject && root !is JsonArray) return null
-        var changed = false
-
-        fun transform(el: JsonElement, parentKey: String): JsonElement = when (el) {
-            is JsonObject -> {
-                val updated = LinkedHashMap<String, JsonElement>(el.size)
-                for ((key, value) in el) {
-                    val nextVal: JsonElement = if (key == "version" && parentKey == "header" && value is JsonPrimitive) {
-                        val parsedVer = value.contentOrNull?.trim()?.toLongOrNull()
-                        if (parsedVer != null && parsedVer >= VERSION_OVERRIDE) {
-                            changed = true
-                            if (value.isString) JsonPrimitive("1") else JsonPrimitive(1L)
-                        } else {
-                            value
-                        }
-                    } else {
-                        transform(value, key)
-                    }
-                    updated[key] = nextVal
-                }
-                JsonObject(updated)
-            }
-            is JsonArray -> JsonArray(el.map { transform(it, parentKey) })
-            else -> el
-        }
-
-        val patchedRoot = transform(root, "")
-        return if (changed) compactJson.encodeToString(JsonElement.serializer(), patchedRoot) else null
     }
 
     fun classifyJoyoseMode(
@@ -569,120 +526,6 @@ object JoyoseOptimizerEngine {
         }
     }
 
-    fun isBoosterActive(status: JoyoseStatusSnapshot): Boolean =
-        status.installed &&
-            status.dbExists &&
-            status.booster.rowPresent &&
-            status.booster.rowEnabled &&
-            status.booster.boosterEnable != false
-
-    fun buildEngineCompatibilityAdvice(
-        status: JoyoseStatusSnapshot,
-        fasRunning: Boolean,
-        asoulRunning: Boolean,
-        smartEngineRunning: Boolean = false,
-        externalOverwriteDetected: Boolean = false,
-    ): JoyoseEngineAdvice {
-        if (!status.installed) {
-            return JoyoseEngineAdvice(
-                message = "com.xiaomi.joyose is not installed on this ROM (AOSP / non-HyperOS).",
-            )
-        }
-        if (!status.rootProbed && !status.dbExists) {
-            if (externalOverwriteDetected) {
-                return JoyoseEngineAdvice(
-                    recommendedPreset = JoyosePreset.DISABLE_BOOSTER,
-                    message = "External frequency overwrite detected while another engine is active. Refresh Joyose and apply 'Disable Booster' for conflict-free control.",
-                    isConflictWarning = true,
-                )
-            }
-            return JoyoseEngineAdvice()
-        }
-        if (!status.dbExists) {
-            return JoyoseEngineAdvice(
-                message = "Joyose cloud database (SmartP.db / teg_config.db) was not found. Connect to the internet on HyperOS or launch a game briefly so Joyose initializes its cloud config, then tap Refresh.",
-            )
-        }
-        if (status.lastError.isNotBlank() && status.rows.isEmpty()) {
-            return JoyoseEngineAdvice()
-        }
-        val boosterActive = status.booster.rowPresent && status.booster.rowEnabled && status.booster.boosterEnable != false
-        val affinityActive = status.booster.rowPresent && status.booster.rowEnabled &&
-            (status.booster.cpusetEnable != false || status.booster.tunerEnable != false)
-
-        if (externalOverwriteDetected) {
-            return if (boosterActive || affinityActive) {
-                JoyoseEngineAdvice(
-                    recommendedPreset = JoyosePreset.DISABLE_BOOSTER,
-                    message = "Conflict detected: Joyose Booster is overwriting frequency or cpuset limits. Apply 'Disable Booster' for conflict-free control.",
-                    isConflictWarning = true,
-                )
-            } else {
-                JoyoseEngineAdvice(
-                    recommendedPreset = if (status.booster.rowPresent) JoyosePreset.DISABLE_BOOSTER else null,
-                    message = "External frequency overwrite detected. Joyose Booster appears silenced; check HyperOS PowerKeeper or vendor perfd if frame pacing fluctuates.",
-                    isConflictWarning = true,
-                )
-            }
-        }
-        if (smartEngineRunning && (boosterActive || affinityActive)) {
-            return JoyoseEngineAdvice(
-                recommendedPreset = JoyosePreset.DISABLE_BOOSTER,
-                message = "Conflict detected: Joyose Booster may override external CPU/GPU clocks and core allocation. Apply 'Disable Booster' to prevent overrides.",
-                isConflictWarning = true,
-            )
-        }
-        if (fasRunning && asoulRunning && boosterActive) {
-            return JoyoseEngineAdvice(
-                recommendedPreset = JoyosePreset.DISABLE_BOOSTER,
-                message = "Conflict detected: fas-rs + AsoulOpt are running while Joyose Booster is active. Apply 'Disable Booster' so Joyose stops overriding CPU clocks, cpuset affinity, and FPS caps.",
-                isConflictWarning = true,
-            )
-        }
-        if (fasRunning && boosterActive) {
-            return JoyoseEngineAdvice(
-                recommendedPreset = JoyosePreset.DISABLE_BOOSTER,
-                message = "Conflict detected: fas-rs is managing frame-aware clocks while Joyose Booster is active. Apply 'Disable Booster' for cooler, conflict-free frame pacing.",
-                isConflictWarning = true,
-            )
-        }
-        if (asoulRunning && affinityActive) {
-            return JoyoseEngineAdvice(
-                recommendedPreset = JoyosePreset.DISABLE_BOOSTER,
-                message = "Conflict detected: AsoulOpt is active while Joyose cpuset/tuner is enabled. Apply 'Disable Booster' (or disable cpuset_enable in Custom Editor) to prevent thread-affinity tug-of-war.",
-                isConflictWarning = true,
-            )
-        }
-        if (status.detectedMode == JoyoseDetectedMode.STOCK_THROTTLED) {
-            val lowest = listOf(status.booster.dynamicFpsM, status.booster.dynamicFps)
-                .mapNotNull { parseLowestThrottleThresholdC(it) }
-                .minOrNull()
-            val threshText = lowest?.let { String.format(Locale.US, "%.1f C", it) } ?: "38-40 C"
-            return JoyoseEngineAdvice(
-                recommendedPreset = JoyosePreset.SMOOTH_DAILY,
-                message = "Stock HyperOS cloud throttling detected (FPS cap starts at $threshText${if (status.booster.scaleAppEnable == true) " + auto resolution downscale ON" else ""}). Apply 'Smooth Daily' for cool smoothness or 'Gaming Unlock' for uncapped FPS.",
-                isConflictWarning = false,
-            )
-        }
-        if ((fasRunning || asoulRunning || smartEngineRunning) && !boosterActive) {
-            val engineLabel = if (smartEngineRunning) "your external engine" else "your native gaming engine"
-            return JoyoseEngineAdvice(
-                message = "Optimal setup: Joyose Booster is silenced while $engineLabel runs cleanly with zero conflicts.",
-                isConflictWarning = false,
-            )
-        }
-        if (!status.isSyncComponentLocked && status.detectedMode != JoyoseDetectedMode.STOCK_THROTTLED) {
-            return JoyoseEngineAdvice(
-                message = "Custom live patch active. Enable 'Lock Cloud Auto-Sync' below so Xiaomi cloud does not overwrite your edits.",
-                isConflictWarning = false,
-            )
-        }
-        return JoyoseEngineAdvice(
-            message = "Live cloud config active (${status.detectedMode.label}). You can unlock sync anytime to pull newer Xiaomi cloud updates, then re-apply your preset in place.",
-            isConflictWarning = false,
-        )
-    }
-
     internal fun extractUser0PackageSection(dumpsysLines: List<String>): List<String> =
         HyperOsSuiteEngine.extractUser0PackageSection(dumpsysLines)
 
@@ -708,11 +551,6 @@ object JoyoseOptimizerEngine {
         return receiverDisabled to jobDisabled
     }
 
-    fun formatPrettyJson(raw: String): String {
-        val parsed = runCatching { compactJson.parseToJsonElement(raw.trim()) }.getOrNull() ?: return raw
-        return runCatching { prettyJson.encodeToString(JsonElement.serializer(), parsed) }.getOrDefault(raw)
-    }
-
     // Root Copy -> Android SQLiteDatabase -> Integrity Check -> Atomic Restore
 
     private fun workDir(context: Context): File =
@@ -731,9 +569,6 @@ object JoyoseOptimizerEngine {
 
     internal fun resolveTargetDbMode(useSmartP: Boolean, keepReadOnlyAfterWrite: Boolean): String =
         if (keepReadOnlyAfterWrite && !useSmartP) "0444" else "0660"
-
-    internal fun buildStageCopySnippet(qDir: String, qStaged: String): String =
-        buildStageVarSnippet("DB", qDir, qStaged)
 
     private fun buildStageVarSnippet(srcVar: String, qDir: String, qStaged: String): String = """
 STAGE_OWN="${'$'}(stat -c '%u:%g' $qDir 2>/dev/null || echo '')"
@@ -852,9 +687,9 @@ done
         }
         val dumpCmd = if (includePackageDump) {
             """
-echo "KL_DUMP_BEGIN"
+echo "NAGI_DUMP_BEGIN"
 dumpsys package $JOYOSE_PKG 2>/dev/null | awk '/^Packages:/{p=1;print;next} p&&/^Hidden system packages:/{exit} p&&/^[A-Za-z]/{exit} p{print}' || true
-echo "KL_DUMP_END"
+echo "NAGI_DUMP_END"
 """.trimIndent()
         } else {
             ""
@@ -903,10 +738,10 @@ echo "KL_DUMP_END"
             appendLine("fi")
             if (dumpCmd.isNotEmpty()) appendLine(dumpCmd)
         }
-        val rawLines = ShellRunner.runRootCapture(script, timeoutSeconds = 12L)
+        val (rc, rawLines) = ShellRunner.runRootCaptureChecked(script, timeoutSeconds = 12L)
         val kv = ShellRunner.parseRootTelemetryBatch(rawLines)
-        val dumpStart = rawLines.indexOf("KL_DUMP_BEGIN")
-        val dumpEnd = rawLines.indexOf("KL_DUMP_END")
+        val dumpStart = rawLines.indexOf("NAGI_DUMP_BEGIN")
+        val dumpEnd = rawLines.indexOf("NAGI_DUMP_END")
         val dumpSlice = if (dumpStart >= 0 && dumpEnd > dumpStart) {
             rawLines.subList(dumpStart + 1, dumpEnd)
         } else {
@@ -929,7 +764,7 @@ echo "KL_DUMP_END"
             smartPFile = stagedSmartP,
             cloudAllPath = kv["CLOUD_PATH"].orEmpty(),
             cloudAllFile = stagedCloud,
-            stageErr = kv["STAGE_ERR"] == "1",
+            stageErr = rc != 0 || kv["STAGE_ERR"] == "1",
             dumpSlice = dumpSlice,
         )
     }
@@ -1257,10 +1092,14 @@ echo "KL_DUMP_END"
             val qBackupPath = ShellRunner.shellQuote(backupPath)
             val backupSaveCmd = if (!alreadyHasBackup && preMutationBackup.isFile) {
                 """
+umask 077
 mkdir -p "$BACKUP_DIR" 2>/dev/null || true
 chmod 0700 "$BACKUP_DIR" 2>/dev/null || true
-if [ ! -f $qBackupPath ] && [ ! -f "${'$'}DB.nagi.bak" ]; then
-  cp -f $qPreBak $qBackupPath && [ -s $qBackupPath ] || exit 1
+if [ ! -e $qBackupPath ] && [ ! -L $qBackupPath ] && [ ! -f "${'$'}DB.nagi.bak" ]; then
+  [ ! -L "$BACKUP_DIR/$targetFileName.bak.tmp" ] || { echo "! Refused symlink backup temp."; exit 1; }
+  cp -f $qPreBak "$BACKUP_DIR/$targetFileName.bak.tmp" && [ -s "$BACKUP_DIR/$targetFileName.bak.tmp" ] || { rm -f "$BACKUP_DIR/$targetFileName.bak.tmp"; exit 1; }
+  chmod 0600 "$BACKUP_DIR/$targetFileName.bak.tmp" 2>/dev/null || true
+  mv -f "$BACKUP_DIR/$targetFileName.bak.tmp" $qBackupPath || { rm -f "$BACKUP_DIR/$targetFileName.bak.tmp"; exit 1; }
   chmod 0600 $qBackupPath 2>/dev/null || true
 fi
 """.trimIndent()
@@ -1277,13 +1116,14 @@ fi
                 appendLine("ORIG_CTX=\"\$(stat -c '%C' \"\$DB\" 2>/dev/null || stat -c '%C' \"\$DB_DIR\" 2>/dev/null || echo '')\"")
                 appendLine("am force-stop $JOYOSE_PKG 2>/dev/null || true")
                 appendLine("_wait=0; while [ \"\$_wait\" -lt 15 ] && pidof $JOYOSE_PKG >/dev/null 2>&1; do sleep 0.1; _wait=\$((_wait + 1)); done")
+                appendLine("if pidof $JOYOSE_PKG >/dev/null 2>&1; then echo \"! Joyose is still running; retry write.\"; exit 1; fi")
                 if (targetStagedSize > 0L) {
                     appendLine("CUR_SZ=\"\$(stat -c '%s' \"\$DB\" 2>/dev/null || echo '')\"")
-                    appendLine("[ -z \"\$CUR_SZ\" ] || [ \"\$CUR_SZ\" = \"$targetStagedSize\" ] || { echo \"! Joyose DB changed concurrently (size mismatch); retry.\"; exit 1; }")
+                    appendLine("[ -n \"\$CUR_SZ\" ] && [ \"\$CUR_SZ\" = \"$targetStagedSize\" ] || { echo \"! Joyose DB changed concurrently (size mismatch); retry.\"; exit 1; }")
                 }
                 if (targetStagedMtime.isNotBlank()) {
                     appendLine("CUR_MT=\"\$(stat -c '%Y' \"\$DB\" 2>/dev/null || echo '')\"")
-                    appendLine("[ -z \"\$CUR_MT\" ] || [ \"\$CUR_MT\" = $qExpectedMtime ] || { echo \"! Joyose DB changed concurrently (mtime mismatch); retry.\"; exit 1; }")
+                    appendLine("[ -n \"\$CUR_MT\" ] && [ \"\$CUR_MT\" = $qExpectedMtime ] || { echo \"! Joyose DB changed concurrently (mtime mismatch); retry.\"; exit 1; }")
                 }
                 if (targetStagedWalSig.isNotBlank()) {
                     val qExpectedWal = ShellRunner.shellQuote(targetStagedWalSig)
@@ -1320,7 +1160,6 @@ fi
     suspend fun applyPreset(
         context: Context,
         preset: JoyosePreset,
-        asoulActive: Boolean,
         keepReadOnlyLock: Boolean,
     ): Pair<Boolean, String> {
         if (preset == JoyosePreset.WIPE_BOOSTER_ROW) {
@@ -1331,20 +1170,25 @@ fi
                 }
                 if (ctx.isHyperOs3SmartP) {
                     val cols = readCloudConfigColumns(db)
-                    val cv = ContentValues().apply {
-                        put("config_name", BOOSTER_CONFIG_NAME)
-                        put("group_name", BOOSTER_CONFIG_NAME)
+                    val updateCv = ContentValues().apply {
                         put("enable", 0)
                         put("version", VERSION_OVERRIDE)
                         if ("with_model" in cols) put("with_model", 0)
                         if ("model" in cols) put("model", "")
                         put("params", "{}")
                     }
-                    val rowId = db.insertWithOnConflict("cloud_config", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-                    if (rowId == -1L) {
-                        Result.failure(IllegalStateException("Failed to write empty booster_config override in SmartP.db."))
-                    } else {
+                    val updated = db.update("cloud_config", updateCv, "config_name = ?", arrayOf(BOOSTER_CONFIG_NAME))
+                    if (updated > 0) {
                         Result.success("Cleared booster_config via disabled HyperOS 3 SmartP.db override (backup preserved).")
+                    } else {
+                        updateCv.put("config_name", BOOSTER_CONFIG_NAME)
+                        updateCv.put("group_name", BOOSTER_CONFIG_NAME)
+                        val rowId = db.insertWithOnConflict("cloud_config", null, updateCv, SQLiteDatabase.CONFLICT_REPLACE)
+                        if (rowId == -1L) {
+                            Result.failure(IllegalStateException("Failed to write empty booster_config override in SmartP.db."))
+                        } else {
+                            Result.success("Cleared booster_config via disabled HyperOS 3 SmartP.db override (backup preserved).")
+                        }
                     }
                 } else {
                     val deleted = db.delete("cloud_config", "config_name = ?", arrayOf(BOOSTER_CONFIG_NAME))
@@ -1356,17 +1200,12 @@ fi
                 }
             }
         }
-        val patch = presetToPatch(preset, asoulActive = asoulActive)
-        val note = if (asoulActive && (preset == JoyosePreset.SMOOTH_DAILY || preset == JoyosePreset.GAMING_UNLOCK)) {
-            " (auto-disabled cpuset/tuner for AsoulOpt compatibility)"
-        } else {
-            ""
-        }
+        val patch = presetToPatch(preset)
         return applyCustomPatch(
             context = context,
             patch = patch,
             keepReadOnlyLock = keepReadOnlyLock,
-            successLabel = "Applied '${preset.label}' in-place on live cloud DB$note.",
+            successLabel = "Applied '${preset.label}' in-place on live cloud DB.",
         )
     }
 
@@ -1407,13 +1246,13 @@ fi
             )
         val effectivePrevVersion = maxOf(curVersion, seedEntry?.version ?: 0L)
         val effectivePatch = if (ctx.isHyperOs3SmartP) patch.copy(bumpVersion = true) else patch
-        val patchedParams = patchBoosterParamsJson(existingParams, effectivePatch).getOrElse { exc ->
-            return@mutateLiveDbAtomically Result.failure(exc)
-        }
         val targetVersion = if (effectivePatch.bumpVersion) {
             maxOf(VERSION_OVERRIDE, effectivePrevVersion + 1L)
         } else {
             effectivePrevVersion
+        }
+        val patchedParams = patchBoosterParamsJson(existingParams, effectivePatch, targetVersion = targetVersion).getOrElse { exc ->
+            return@mutateLiveDbAtomically Result.failure(exc)
         }
         if (existsInTarget) {
             val cv = ContentValues().apply {
@@ -1449,97 +1288,6 @@ fi
         }
     }
 
-    suspend fun setCloudConfigRowEnabled(
-        context: Context,
-        configName: String,
-        enabled: Boolean,
-        keepReadOnlyLock: Boolean,
-    ): Pair<Boolean, String> {
-        val clean = configName.trim()
-        if (!isValidConfigName(clean)) return false to "Invalid config_name: $configName"
-        return mutateLiveDbAtomically(context, keepReadOnlyAfterWrite = keepReadOnlyLock) { ctx ->
-            val db = ctx.db
-            if (!hasCloudConfigTable(readSqliteTableNames(db))) {
-                return@mutateLiveDbAtomically Result.failure(
-                    IllegalStateException("cloud_config table is not present in ${ctx.targetFileName}."),
-                )
-            }
-            val cv = ContentValues().apply {
-                put("enable", if (enabled) 1 else 0)
-            }
-            val n = db.update("cloud_config", cv, "config_name = ?", arrayOf(clean))
-            if (n > 0) {
-                Result.success("Set '$clean' enable=${if (enabled) 1 else 0} in live ${ctx.targetFileName}.")
-            } else if (ctx.isHyperOs3SmartP) {
-                val seed = ctx.cloudSeedEntries[clean]
-                    ?: return@mutateLiveDbAtomically Result.failure(IllegalStateException("Row '$clean' not found in cloud_config or cloud_all_data.db."))
-                val cols = readCloudConfigColumns(db)
-                val insertCv = ContentValues().apply {
-                    put("config_name", seed.configName)
-                    put("group_name", seed.groupName)
-                    put("enable", if (enabled) 1 else 0)
-                    put("version", maxOf(VERSION_OVERRIDE, seed.version + 1L))
-                    if ("with_model" in cols) put("with_model", if (seed.withModel) 1 else 0)
-                    if ("model" in cols) put("model", seed.model)
-                    put("params", seed.paramsJson)
-                }
-                val id = db.insertWithOnConflict("cloud_config", null, insertCv, SQLiteDatabase.CONFLICT_REPLACE)
-                if (id != -1L) {
-                    Result.success("Set '$clean' enable=${if (enabled) 1 else 0} via SmartP.db override.")
-                } else {
-                    Result.failure(IllegalStateException("Failed to write '$clean' override in SmartP.db."))
-                }
-            } else {
-                Result.failure(IllegalStateException("Row '$clean' not found in cloud_config."))
-            }
-        }
-    }
-
-    suspend fun readRowPrettyJson(
-        context: Context,
-        configName: String,
-    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        cachedAppContext = context.applicationContext
-        val clean = configName.trim()
-        if (!isValidConfigName(clean)) return@withContext false to "Invalid config_name."
-        ioMutex.withLock {
-            val opDir = allocateOpDir(context)
-            try {
-                val staged = stageAllJoyoseDbs(opDir, stopJoyoseFirst = false, includePackageDump = false)
-                val (tegHasCloud, tegEntries) = if (staged.tegFile.isFile && staged.tegFile.length() > 0L) {
-                    inspectDbCloudTable(staged.tegFile)
-                } else {
-                    false to emptyList()
-                }
-                val (smartPHasCloud, smartPEntries) = if (staged.smartPFile.isFile && staged.smartPFile.length() > 0L) {
-                    inspectDbCloudTable(staged.smartPFile)
-                } else {
-                    false to emptyList()
-                }
-                val entry = if (tegHasCloud && (tegEntries.isNotEmpty() || !smartPHasCloud)) {
-                    tegEntries.firstOrNull { it.configName == clean }
-                } else {
-                    val cloudAllEntries = if (staged.cloudAllFile.isFile && staged.cloudAllFile.length() > 0L) {
-                        readCloudAllDataEntriesFromFile(staged.cloudAllFile)
-                    } else {
-                        emptyList()
-                    }
-                    mergeHyperOsCloudEntries(smartPEntries, cloudAllEntries).firstOrNull { it.configName == clean }
-                }
-                val raw = entry?.paramsJson.orEmpty()
-                if (raw.isBlank()) {
-                    false to "Row '$clean' not found or has empty params."
-                } else {
-                    true to formatPrettyJson(raw)
-                }
-            } catch (exc: Exception) {
-                false to "Failed to read '$clean': ${exc.message}"
-            } finally {
-                deleteOpDir(opDir)
-            }
-        }
-    }
-
     internal fun buildCloudSyncComponentsScript(lock: Boolean): String {
         val verb = if (lock) "disable" else "enable"
         return """
@@ -1571,12 +1319,26 @@ fi
         ioMutex.withLock {
             val resolvedContext = context?.applicationContext ?: cachedAppContext
             if (lock && resolvedContext != null) {
+                val opDir = allocateOpDir(resolvedContext)
+                try {
+                    val staged = stageAllJoyoseDbs(opDir, stopJoyoseFirst = false, includePackageDump = false)
+                    val hasTeg = staged.tegPath.isNotBlank() && staged.tegFile.isFile && staged.tegFile.length() > 0L
+                    val hasSmartP = staged.smartPPath.isNotBlank() && staged.smartPFile.isFile && staged.smartPFile.length() > 0L
+                    val (tegHasCloud, tegEntries) = if (hasTeg) inspectDbCloudTable(staged.tegFile) else (false to emptyList())
+                    val (smartPHasCloud, _) = if (hasSmartP) inspectDbCloudTable(staged.smartPFile) else (false to emptyList())
+                    val useSmartP = !(tegHasCloud && (tegEntries.isNotEmpty() || !smartPHasCloud)) && smartPHasCloud
+                    if (useSmartP) {
+                        return@withLock false to "Read-only lock (0444) is disabled on HyperOS 3 SmartP.db because SmartOpService crashes without write access. Use Lock Cloud Auto-Sync instead."
+                    }
+                } finally {
+                    deleteOpDir(opDir)
+                }
                 return@withLock mutateLiveDbAtomicallyLocked(
                     context = resolvedContext,
                     keepReadOnlyAfterWrite = true,
                 ) { ctx ->
                     if (ctx.isHyperOs3SmartP) {
-                        Result.success("SmartP.db kept writable (0660) on HyperOS 3: chmod 0444 crashes Joyose SmartOpService. Version 2099123199 + Cloud Auto-Sync Lock already protects your patch.")
+                        Result.failure(IllegalStateException("SmartP.db must remain writable (0660) on HyperOS 3."))
                     } else {
                         Result.success("${ctx.targetFileName} checkpointed and set to 0444 (Read-Only Lock ON).")
                     }
@@ -1615,12 +1377,14 @@ fi
                   if [ -f "${'$'}p" ]; then TEG_DB="${'$'}p"; break; fi
                 done
                 UPDATED=0
+                KEPT_RW=0
                 am force-stop $JOYOSE_PKG 2>/dev/null || true
                 for DB in "${'$'}SMARTP_DB" "${'$'}TEG_DB"; do
                   if [ -n "${'$'}DB" ] && [ -f "${'$'}DB" ]; then
                     chattr -i "${'$'}DB" 2>/dev/null || true
                     if [ "${'$'}DB" = "${'$'}SMARTP_DB" ] && [ "$mode" = "0444" ]; then
                       chmod 0660 "${'$'}DB" 2>&1 || exit 1
+                      KEPT_RW=${'$'}((KEPT_RW + 1))
                     else
                       $walHandling
                       chmod $mode "${'$'}DB" 2>&1 || exit 1
@@ -1632,7 +1396,11 @@ fi
                   echo "! Joyose DB not found."
                   exit 2
                 fi
-                echo "Joyose DB permission set to $mode (${if (lock) "Read-Only Lock ON" else "Writable"})."
+                if [ "${'$'}KEPT_RW" -gt 0 ] && [ "${'$'}UPDATED" -eq "${'$'}KEPT_RW" ]; then
+                  echo "SmartP.db kept writable (0660) on HyperOS 3 to prevent crashes."
+                else
+                  echo "Joyose DB permission set to $mode (${if (lock) "Read-Only Lock ON" else "Writable"})."
+                fi
             """.trimIndent()
             val msgs = mutableListOf<String>()
             val rc = ShellRunner.runRootStreaming(script, { msgs += it }, timeoutSeconds = 8L)
@@ -1643,6 +1411,7 @@ fi
     internal fun buildRestoreStockBackupScript(): String = """
                 am force-stop $JOYOSE_PKG 2>/dev/null || true
                 _wait=0; while [ "${'$'}_wait" -lt 15 ] && pidof $JOYOSE_PKG >/dev/null 2>&1; do sleep 0.1; _wait=${'$'}((_wait + 1)); done
+                if pidof $JOYOSE_PKG >/dev/null 2>&1; then echo "! Joyose is still running; retry restore."; exit 1; fi
                 SMARTP_DB=""
                 for p in "$SMARTP_PRIMARY_DB_PATH" "$SMARTP_MIRROR_DB_PATH" "$SMARTP_FALLBACK_DB_PATH"; do
                   if [ -f "${'$'}p.nagi.bak" ] || [ -f "${'$'}p" ]; then SMARTP_DB="${'$'}p"; break; fi
@@ -1654,11 +1423,13 @@ fi
                 RESTORED=0
                 for DB in "${'$'}SMARTP_DB" "${'$'}TEG_DB"; do
                   if [ -z "${'$'}DB" ]; then continue; fi
+                  [ ! -L "${'$'}DB" ] || { echo "! Refused symlink target DB."; exit 1; }
+                  [ ! -L "${'$'}DB.nagi.tmp" ] || { echo "! Refused symlink temp DB."; exit 1; }
                   DB_BASE="${'$'}(basename "${'$'}DB")"
                   BAK_SRC=""
-                  if [ -f "$BACKUP_DIR/${'$'}DB_BASE.bak" ]; then
+                  if [ -f "$BACKUP_DIR/${'$'}DB_BASE.bak" ] && [ ! -L "$BACKUP_DIR/${'$'}DB_BASE.bak" ]; then
                     BAK_SRC="$BACKUP_DIR/${'$'}DB_BASE.bak"
-                  elif [ -f "${'$'}DB.nagi.bak" ]; then
+                  elif [ -f "${'$'}DB.nagi.bak" ] && [ ! -L "${'$'}DB.nagi.bak" ]; then
                     BAK_SRC="${'$'}DB.nagi.bak"
                   fi
                   if [ -n "${'$'}BAK_SRC" ]; then
@@ -1667,6 +1438,7 @@ fi
                     ORIG_CTX="${'$'}(stat -c '%C' "${'$'}DB" 2>/dev/null || stat -c '%C' "${'$'}DB_DIR" 2>/dev/null || echo '')"
                     chattr -i "${'$'}DB" 2>/dev/null || true
                     chmod 0660 "${'$'}DB" 2>/dev/null || true
+                    rm -f "${'$'}DB.nagi.tmp" 2>/dev/null || true
                     cp -f "${'$'}BAK_SRC" "${'$'}DB.nagi.tmp" 2>&1 || exit 1
                     if [ -n "${'$'}OWNER" ]; then chown "${'$'}OWNER" "${'$'}DB.nagi.tmp" 2>/dev/null || { rm -f "${'$'}DB.nagi.tmp"; echo "! chown failed"; exit 1; }; fi
                     if [ -n "${'$'}ORIG_CTX" ] && [ "${'$'}ORIG_CTX" != "?" ]; then chcon "${'$'}ORIG_CTX" "${'$'}DB.nagi.tmp" 2>/dev/null || true; fi
@@ -1690,82 +1462,57 @@ fi
                 fi
             """.trimIndent()
 
-    suspend fun restoreStockBackupAndUnlock(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+    private fun verifyBackupIntegrity(context: Context, backupPath: String): String? {
+        val opDir = allocateOpDir(context)
+        try {
+            val staged = File(opDir, "verify.bak")
+            val qDir = ShellRunner.shellQuote(opDir.absolutePath)
+            val qStaged = ShellRunner.shellQuote(staged.absolutePath)
+            val qBak = ShellRunner.shellQuote(backupPath)
+            val stageScript = """
+                BAK=$qBak
+                [ -f "${'$'}BAK" ] && [ ! -L "${'$'}BAK" ] || { echo "! Missing or symlink backup."; exit 1; }
+                ${buildStageVarSnippet("BAK", qDir, qStaged)}
+            """.trimIndent()
+            val (rc, _) = ShellRunner.runRootCaptureChecked(stageScript, timeoutSeconds = 8L)
+            if (rc != 0 || !staged.isFile || staged.length() <= 0L) {
+                return "Could not stage Joyose backup for integrity check."
+            }
+            val ok = runCatching {
+                SQLiteDatabase.openDatabase(staged.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    db.rawQuery("PRAGMA integrity_check", null).use { c ->
+                        c.moveToFirst() && c.getString(0).equals("ok", ignoreCase = true)
+                    }
+                }
+            }.getOrDefault(false)
+            return if (ok) null else "Joyose stock backup failed SQLite integrity check; restore aborted."
+        } finally {
+            deleteOpDir(opDir)
+        }
+    }
+
+    suspend fun restoreStockBackupAndUnlock(context: Context? = null): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         ioMutex.withLock {
+            val resolvedContext = context?.applicationContext ?: cachedAppContext
+            if (resolvedContext != null) {
+                val findBackupScript = """
+                    for b in "$BACKUP_DIR/SmartP.db.bak" "$BACKUP_DIR/teg_config.db.bak" "$SMARTP_PRIMARY_DB_PATH.nagi.bak" "$SMARTP_MIRROR_DB_PATH.nagi.bak" "$SMARTP_FALLBACK_DB_PATH.nagi.bak" "$PRIMARY_DB_PATH.nagi.bak" "$MIRROR_DB_PATH.nagi.bak" "$FALLBACK_DB_PATH.nagi.bak"; do
+                      if [ -f "${'$'}b" ] && [ ! -L "${'$'}b" ]; then echo "${'$'}b"; fi
+                    done
+                """.trimIndent()
+                val (findRc, bakPaths) = ShellRunner.runRootCaptureChecked(findBackupScript, timeoutSeconds = 6L)
+                if (findRc == 0) {
+                    for (bakPath in bakPaths.map { it.trim() }.filter { it.isNotEmpty() }) {
+                        verifyBackupIntegrity(resolvedContext, bakPath)?.let { err ->
+                            return@withLock false to err
+                        }
+                    }
+                }
+            }
             val script = buildRestoreStockBackupScript()
             val msgs = mutableListOf<String>()
             val rc = ShellRunner.runRootStreaming(script, { msgs += it }, timeoutSeconds = 12L)
             (rc == 0) to (msgs.lastOrNull() ?: "Restore failed (exit $rc).")
-        }
-    }
-
-    /**
-     * Unlocks cloud sync components, makes DB writable, and clears any Nagi version override
-     * (`>= VERSION_OVERRIDE`): on HyperOS 3 (`SmartP.db`), removes override rows so Joyose pulls
-     * stock `cloud_all_data.db` immediately; on legacy `teg_config.db`, resets `version` to `1`.
-     */
-    suspend fun unlockAndPrepareCloudResync(context: Context): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        cachedAppContext = context.applicationContext
-        ioMutex.withLock {
-            val (mutOk, mutMsg) = mutateLiveDbAtomicallyLocked(context, keepReadOnlyAfterWrite = false) { ctx ->
-                val db = ctx.db
-                if (!hasCloudConfigTable(readSqliteTableNames(db))) {
-                    return@mutateLiveDbAtomicallyLocked Result.success("No cloud_config table to reset; proceeding to unlock cloud sync.")
-                }
-                if (ctx.isHyperOs3SmartP) {
-                    db.delete("cloud_config", "version >= ?", arrayOf(VERSION_OVERRIDE.toString()))
-                    return@mutateLiveDbAtomicallyLocked Result.success("Cleared HyperOS 3 SmartP.db overrides for fresh cloud sync.")
-                }
-                val updates = mutableListOf<Triple<Long, Boolean, String?>>()
-                db.rawQuery("SELECT _id, version, params FROM cloud_config", null).use { c ->
-                    while (c.moveToNext()) {
-                        val id = c.getLong(0)
-                        val ver = c.getLong(1)
-                        val params = c.getString(2).orEmpty()
-                        val resetCol = ver >= VERSION_OVERRIDE
-                        val resetParams = resetHeaderVersionOverrideInParamsJson(params)
-                        if (resetCol || resetParams != null) {
-                            updates += Triple(id, resetCol, resetParams)
-                        }
-                    }
-                }
-                for ((id, resetCol, resetParams) in updates) {
-                    val cv = ContentValues().apply {
-                        if (resetCol) put("version", 1L)
-                        if (resetParams != null) put("params", resetParams)
-                    }
-                    if (cv.size() > 0) {
-                        db.update("cloud_config", cv, "_id = ?", arrayOf(id.toString()))
-                    }
-                }
-                Result.success("Reset version override for fresh cloud sync.")
-            }
-            if (!mutOk) {
-                return@withLock false to mutMsg
-            }
-            val script = """
-                SMARTP_DB=""
-                for p in "$SMARTP_PRIMARY_DB_PATH" "$SMARTP_MIRROR_DB_PATH" "$SMARTP_FALLBACK_DB_PATH"; do
-                  if [ -f "${'$'}p" ]; then SMARTP_DB="${'$'}p"; break; fi
-                done
-                TEG_DB=""
-                for p in "$PRIMARY_DB_PATH" "$MIRROR_DB_PATH" "$FALLBACK_DB_PATH"; do
-                  if [ -f "${'$'}p" ]; then TEG_DB="${'$'}p"; break; fi
-                done
-                for DB in "${'$'}SMARTP_DB" "${'$'}TEG_DB"; do
-                  if [ -n "${'$'}DB" ] && [ -f "${'$'}DB" ]; then
-                    chattr -i "${'$'}DB" 2>/dev/null || true
-                    chmod 0660 "${'$'}DB" 2>/dev/null || true
-                  fi
-                done
-                pm enable $CLOUD_SERVER_RECEIVER 2>/dev/null || true
-                pm enable $JOB_SCHEDULE_SERVICE 2>/dev/null || true
-                am force-stop $JOYOSE_PKG 2>/dev/null || true
-                echo "Cloud sync unlocked, DB writable, and override cleared. Stay online or launch a game briefly, then tap Refresh to inspect the newest cloud config."
-            """.trimIndent()
-            val msgs = mutableListOf<String>()
-            val rc = ShellRunner.runRootStreaming(script, { msgs += it }, timeoutSeconds = 10L)
-            (rc == 0) to (msgs.lastOrNull() ?: "Unlocked cloud sync.")
         }
     }
 }

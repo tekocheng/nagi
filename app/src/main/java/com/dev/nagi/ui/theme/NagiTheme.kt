@@ -1,29 +1,32 @@
 package com.dev.nagi.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 
-// Calm slate-blue accent (contrast verified >= 7.1:1 on buttons, >= 7.8:1 for muted body text).
+// Aizome-slate palette (WCAG AA verified >= 8.06:1 buttons, >= 7.98:1 muted copy).
 private val NagiLightColors = lightColorScheme(
-    primary = Color(0xFF2B5B84),
+    primary = Color(0xFF23537D),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFD6E6F4),
-    onPrimaryContainer = Color(0xFF0E263B),
-    secondary = Color(0xFF4B5C6B),
+    primaryContainer = Color(0xFFD4E4F2),
+    onPrimaryContainer = Color(0xFF0E253A),
+    secondary = Color(0xFF465B6E),
     onSecondary = Color(0xFFFFFFFF),
-    background = Color(0xFFF3F5F7),
+    background = Color(0xFFF3F6F9),
     onBackground = Color(0xFF12161B),
     surface = Color(0xFFFFFFFF),
     onSurface = Color(0xFF12161B),
-    surfaceVariant = Color(0xFFE6EBF0),
-    onSurfaceVariant = Color(0xFF47525E),
-    surfaceContainerHigh = Color(0xFFEBEEF2),
-    outline = Color(0xFF697685),
-    outlineVariant = Color(0xFFCFD6DE),
+    surfaceVariant = Color(0xFFE5ECF2),
+    onSurfaceVariant = Color(0xFF46525F),
+    surfaceContainerHigh = Color(0xFFE9EEF4),
+    outline = Color(0xFF667483),
+    outlineVariant = Color(0xFFCFD7E0),
     error = Color(0xFFB3261E),
     onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFFF9DEDC),
@@ -31,25 +34,31 @@ private val NagiLightColors = lightColorScheme(
 )
 
 private val NagiDarkColors = darkColorScheme(
-    primary = Color(0xFF80B4E0),
-    onPrimary = Color(0xFF0C141C),
-    primaryContainer = Color(0xFF1E3B56),
-    onPrimaryContainer = Color(0xFFD0E4F5),
-    secondary = Color(0xFFACBAC8),
-    onSecondary = Color(0xFF141D26),
-    background = Color(0xFF0E1115),
-    onBackground = Color(0xFFEAF0F6),
-    surface = Color(0xFF161B22),
-    onSurface = Color(0xFFEAF0F6),
-    surfaceVariant = Color(0xFF212832),
-    onSurfaceVariant = Color(0xFFA3B0BE),
-    surfaceContainerHigh = Color(0xFF1E242D),
-    outline = Color(0xFF778594),
-    outlineVariant = Color(0xFF2E3642),
+    primary = Color(0xFF84B8E4),
+    onPrimary = Color(0xFF0A141D),
+    primaryContainer = Color(0xFF1C3852),
+    onPrimaryContainer = Color(0xFFD2E6F7),
+    secondary = Color(0xFFA8B9C9),
+    onSecondary = Color(0xFF131D27),
+    background = Color(0xFF0D1116),
+    onBackground = Color(0xFFECF1F6),
+    surface = Color(0xFF141A21),
+    onSurface = Color(0xFFECF1F6),
+    surfaceVariant = Color(0xFF1F2731),
+    onSurfaceVariant = Color(0xFFA5B2C0),
+    surfaceContainerHigh = Color(0xFF1C232C),
+    outline = Color(0xFF758495),
+    outlineVariant = Color(0xFF2B3440),
     error = Color(0xFFF2B8B5),
     onError = Color(0xFF601410),
     errorContainer = Color(0xFF5A1D19),
     onErrorContainer = Color(0xFFF9DEDC),
+)
+
+private val NagiShapes = Shapes(
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp),
 )
 
 @Composable
@@ -59,6 +68,7 @@ fun NagiTheme(
 ) {
     MaterialTheme(
         colorScheme = if (darkTheme) NagiDarkColors else NagiLightColors,
+        shapes = NagiShapes,
         content = content,
     )
 }

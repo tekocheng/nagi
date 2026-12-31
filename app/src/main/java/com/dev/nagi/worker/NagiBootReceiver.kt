@@ -23,11 +23,13 @@ class NagiBootReceiver : BroadcastReceiver() {
         val req = OneTimeWorkRequestBuilder<NagiCoolDownBootWorker>()
             .setInitialDelay(25L, TimeUnit.SECONDS)
             .build()
-        WorkManager.getInstance(appCtx).enqueueUniqueWork(
-            "nagi_cooldown_boot",
-            ExistingWorkPolicy.REPLACE,
-            req,
-        )
+        runCatching {
+            WorkManager.getInstance(appCtx).enqueueUniqueWork(
+                "nagi_cooldown_boot",
+                ExistingWorkPolicy.KEEP,
+                req,
+            )
+        }
     }
 }
 
@@ -40,16 +42,19 @@ class NagiCoolDownBootWorker(
         val wantsTelemetry = HyperOsSuiteEngine.isTelemetryCoolDownBootEnabled(applicationContext)
         if (!wantsKernel && !wantsTelemetry) return Result.success()
 
-        if (!ShellRunner.hasRootNow()) {
+        if (!ShellRunner.hasRootNow(forceProbe = true)) {
             return if (runAttemptCount < 2) Result.retry() else Result.success()
         }
+        var shouldRetry = false
         if (wantsTelemetry) {
-            HyperOsSuiteEngine.setHyperOsLogcatSilenced(true)
-            HyperOsSuiteEngine.setHyperOsTelemetryFrozen(applicationContext, true)
+            val (logOk, _) = HyperOsSuiteEngine.setHyperOsLogcatSilenced(true)
+            val (telOk, _) = HyperOsSuiteEngine.setHyperOsTelemetryFrozen(applicationContext, true)
+            if (!logOk || !telOk) shouldRetry = true
         }
         if (wantsKernel) {
-            HyperOsSuiteEngine.setHyperOsKernelCoolDown(applicationContext, true)
+            val (kOk, _) = HyperOsSuiteEngine.setHyperOsKernelCoolDown(applicationContext, true)
+            if (!kOk) shouldRetry = true
         }
-        return Result.success()
+        return if (shouldRetry && runAttemptCount < 2) Result.retry() else Result.success()
     }
 }
