@@ -55,6 +55,7 @@ data class NagiUiState(
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_INSTALLED,
     val checkingAccess: Boolean = true,
     val themePref: ThemePreference = ThemePreference.SYSTEM,
+    val dynamicColor: Boolean = true,
     val loading: Boolean = false,
     val busy: Boolean = false,
     val banner: String = "",
@@ -79,6 +80,7 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
         NagiUiState(
             setupCompleted = prefs.getBoolean(KEY_SETUP_COMPLETED, false),
             themePref = readInitialThemePref(),
+            dynamicColor = prefs.getBoolean(KEY_DYNAMIC_COLOR, true),
         ),
     )
     val state: StateFlow<NagiUiState> = _state.asStateFlow()
@@ -115,6 +117,11 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
     fun cycleTheme(currentlyDark: Boolean) {
         val next = if (currentlyDark) ThemePreference.LIGHT else ThemePreference.DARK
         setThemePreference(next)
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DYNAMIC_COLOR, enabled).apply()
+        _state.update { it.copy(dynamicColor = enabled) }
     }
 
     fun setWizardStep(step: Int) {
@@ -512,6 +519,7 @@ class NagiViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val KEY_SETUP_COMPLETED = "setup_completed"
         private const val KEY_THEME_PREF = "theme_pref"
+        private const val KEY_DYNAMIC_COLOR = "dynamic_color"
         private const val KEY_LEGACY_DARK_THEME = "dark_theme"
         private const val KEY_SAVED_DNS_MODE = "saved_private_dns_mode"
         private const val KEY_SAVED_DNS_HOST = "saved_private_dns_host"

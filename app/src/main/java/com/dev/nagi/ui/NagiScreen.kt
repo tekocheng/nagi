@@ -1,5 +1,6 @@
 package com.dev.nagi.ui
 
+import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -182,7 +183,11 @@ private fun NagiSetupWizard(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     when (step) {
-                        0 -> WizardWelcomeStep(state = state, onSetTheme = vm::setThemePreference)
+                        0 -> WizardWelcomeStep(
+                            state = state,
+                            onSetTheme = vm::setThemePreference,
+                            onSetDynamicColor = vm::setDynamicColor,
+                        )
                         1 -> WizardAccessStep(state = state, vm = vm)
                         else -> WizardSafetyStep(state = state)
                     }
@@ -229,6 +234,7 @@ private fun NagiSetupWizard(
 private fun WizardWelcomeStep(
     state: NagiUiState,
     onSetTheme: (ThemePreference) -> Unit,
+    onSetDynamicColor: (Boolean) -> Unit,
 ) {
     Spacer(Modifier.height(4.dp))
     Text(
@@ -279,6 +285,19 @@ private fun WizardWelcomeStep(
                     }
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            val supportsDynamic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            ToggleRow(
+                title = "Material You (Dynamic color)",
+                subtitle = if (supportsDynamic) {
+                    "Use wallpaper colors on Android 12+. Turn off for Nagi's aizome-slate palette."
+                } else {
+                    "Requires Android 12+. Using Nagi's aizome-slate palette."
+                },
+                checked = supportsDynamic && state.dynamicColor,
+                enabled = supportsDynamic,
+                onCheckedChange = onSetDynamicColor,
+            )
         }
     }
 }

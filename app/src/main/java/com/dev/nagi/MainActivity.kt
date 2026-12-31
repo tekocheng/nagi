@@ -43,7 +43,7 @@ class MainActivity : ComponentActivity() {
                     },
                 )
             }
-            NagiTheme(darkTheme = darkTheme) {
+            NagiTheme(darkTheme = darkTheme, dynamicColor = state.dynamicColor) {
                 NagiRoot(state = state, vm = viewModel)
             }
         }
