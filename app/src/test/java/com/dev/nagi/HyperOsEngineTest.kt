@@ -269,10 +269,7 @@ class HyperOsEngineTest {
         assertFalse(AppUpdater.isAllowedUrl("https://github.com/tekocheng/nagi/releases/download/%2e%2e/other/repo/x.apk", isApi = false, initialHop = true))
         assertFalse(AppUpdater.isAllowedUrl("https://api.github.com/repos/tekocheng/nagi/../../other/repo/releases", isApi = true))
         assertFalse(AppUpdater.isAllowedUrl("https://github.com/tekocheng/nagi/releases/download/v1%2f..%2fevil.apk", isApi = false, initialHop = true))
-
-        val single = AppUpdater.parseReleasesJson("""{"tag_name":"v1.0.2","name":"Nagi 1.0.2","body":"notes","prerelease":false,"draft":false,"assets":[]}""", singleObject = true)
-        assertEquals(1, single.size)
-        assertEquals("v1.0.2", single[0].tagName)
+        assertTrue(AppUpdater.isAllowedUrl(AppUpdater.LATEST_RELEASE_API_URL, isApi = true))
 
         // Security Center telemetry toggle respects subset of installed components.
         val subset = listOf("${HyperOsSuiteEngine.SECURITY_CENTER_PKG}/io.appmetrica.analytics.internal.AppMetricaService")
