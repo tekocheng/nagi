@@ -169,3 +169,12 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "$APK_PATH" "$SHA_PATH" "${FLAGS[@]}"
           fi
+          ci_tag_re='^v[0-9]+\.[0-9]+\.[0-9]+-(ci|canary)([.-]|$)'
+          if [[ "$IS_PRERELEASE" == "true" && "$RELEASE_TAG" =~ $ci_tag_re ]]; then
+            # Prune older CI/canary prereleases only after the new release and assets succeed.
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.prerelease == true) | .tag_name' | while IFS= read -r old_tag; do
+              if [[ -n "$old_tag" && "$old_tag" != "$RELEASE_TAG" && "$old_tag" =~ $ci_tag_re ]]; then
+                gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+              fi
+            done
+          fi
